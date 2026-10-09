@@ -21,12 +21,12 @@ from sqlalchemy.orm import selectinload
 from app.core.config import get_settings
 from app.core.bot_ui import load_bot_ui
 from app.core.db import SessionLocal
-from app.models.entities import Admin, AdminRole, AuditLog, Category, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, User, Wallet
+from app.models.entities import Admin, AdminRole, AuditLog, Broadcast, BroadcastDelivery, Category, DeliveryMode, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, User, Wallet
 from app.services.orders import purchase_product
 from app.services.telegram_orders import delivered_order_message
 from app.services.payments.invoices import create_bep20_invoice, format_payment_amount
 from app.services.payments.addresses import get_or_create_bsc_deposit_address, register_bsc_webhook_address
-from app.services.inventory import decrypt_inventory, encrypt_inventory
+from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
 from app.services.catalog import format_warranty
 from app.services.wallet import post_wallet_transaction
 
@@ -48,6 +48,29 @@ async def _edit_if_changed(message: Message, text: str, **kwargs) -> None:
 
 class DepositAmount(StatesGroup):
     waiting_custom = State()
+
+
+class ProductCreate(StatesGroup):
+    name = State()
+    price = State()
+    delivery_mode = State()
+    warranty_days = State()
+    description = State()
+    instructions = State()
+    category = State()
+    stock = State()
+
+
+class ProductEdit(StatesGroup):
+    field = State()
+
+
+class StockEdit(StatesGroup):
+    value = State()
+
+
+class StockAdd(StatesGroup):
+    items = State()
 
 
 def quick_menu(ui: dict) -> ReplyKeyboardMarkup:
@@ -619,6 +642,8 @@ async def help_command(message: Message) -> None:
                 text += "\n/deliver ORDER_CODE delivery text · Deliver an order"
             if "*" in permissions or "wallet:adjust" in permissions:
                 text += "\n/credit @username amount [reason] · Credit a wallet"
+            if "*" in permissions or "products:manage" in permissions:
+                text += "\n/products · Manage products and stock\n/product_add · Create a product"
     await message.answer(text + "\n\nSupport: @" + get_settings().support_username)
 
 
@@ -902,6 +927,7 @@ async def admin_pending(message: Message) -> None:
         permissions = set(role.permissions or [])
         can_deliver = "*" in permissions or "orders:deliver" in permissions
         can_credit = "*" in permissions or "wallet:adjust" in permissions
+        can_manage_products = "*" in permissions or "products:manage" in permissions
         orders = (await session.scalars(select(Order).where(Order.status == OrderStatus.PAID_AWAITING_ADMIN).order_by(Order.created_at))).all() if can_deliver else []
     lines = ["🛠 <b>Admin tools</b>"]
     lines.append("/admin · Show this menu")
@@ -913,9 +939,535 @@ async def admin_pending(message: Message) -> None:
             lines.append("No pending deliveries.")
     if can_credit:
         lines.append("\n/credit @username amount [reason] · Admin-only wallet credit")
-    if not can_deliver and not can_credit:
+    if can_manage_products:
+        lines.append("\n/products · List and manage products\n/product_add · Create a product")
+    if not can_deliver and not can_credit and not can_manage_products:
         lines.append("Your role has no Telegram admin actions assigned. Use the web panel for your permitted tasks.")
     await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+async def _product_admin(telegram_id: int):
+    async with SessionLocal() as session:
+        admin = await session.scalar(select(Admin).where(Admin.telegram_id == telegram_id, Admin.is_active.is_(True)))
+        role = await session.get(AdminRole, admin.role_id) if admin else None
+        permissions = set(role.permissions or []) if role else set()
+        if admin and ("*" in permissions or "products:manage" in permissions):
+            return admin.id
+    return None
+
+
+async def _queue_bot_product_notice(session, admin_id, product: Product, message_text: str, action: str) -> None:
+    recipients = (await session.scalars(select(User.id).where(User.is_blocked.is_(False)))).all()
+    if not recipients:
+        return
+    broadcast = Broadcast(message=message_text, status="QUEUED", created_by=admin_id,
+                          product_id=product.id, product_action=action)
+    session.add(broadcast)
+    await session.flush()
+    session.add_all([BroadcastDelivery(broadcast_id=broadcast.id, user_id=user_id, status="PENDING")
+                     for user_id in recipients])
+
+
+@dp.message(Command("cancel"))
+async def cancel_admin_flow(message: Message, state: FSMContext) -> None:
+    if await state.get_state():
+        await state.clear()
+        await message.answer("Admin action cancelled.")
+    else:
+        await message.answer("There is no active action to cancel.")
+
+
+def _admin_product_keyboard(products: list[Product]) -> InlineKeyboardMarkup:
+    rows = []
+    for product in products:
+        state = "🟢" if product.is_active else "⚫"
+        rows.append([InlineKeyboardButton(text=f"{state} {product.name}"[:64], callback_data=f"product-admin:open:{product.id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("products"))
+async def admin_products_command(message: Message) -> None:
+    if not message.from_user or not await _product_admin(message.from_user.id):
+        await message.answer("Access denied.")
+        return
+    async with SessionLocal() as session:
+        products = (await session.scalars(select(Product).order_by(Product.name).limit(50))).all()
+    if not products:
+        await message.answer("No products yet. Use /product_add to create one.")
+        return
+    await message.answer("🛠 <b>Products</b> · Tap one to manage it", reply_markup=_admin_product_keyboard(products), parse_mode="HTML")
+
+
+@dp.message(Command("product_add"))
+async def product_add_start(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not await _product_admin(message.from_user.id):
+        await message.answer("Access denied.")
+        return
+    await state.clear()
+    await state.set_state(ProductCreate.name)
+    await message.answer("Enter the product name (up to 180 characters). Send /cancel to stop.")
+
+
+@dp.message(ProductCreate.name)
+async def product_add_name(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    if not value or len(value) > 180:
+        await message.answer("Name must be 1–180 characters. Try again, or /cancel.")
+        return
+    await state.update_data(name=value)
+    await state.set_state(ProductCreate.price)
+    await message.answer("Enter the USD price (example: 4.99).")
+
+
+@dp.message(ProductCreate.price)
+async def product_add_price(message: Message, state: FSMContext) -> None:
+    try:
+        value = Decimal((message.text or "").strip())
+        if not value.is_finite() or value < 0 or value >= Decimal("10000000000000000") or value.as_tuple().exponent < -2:
+            raise ValueError
+    except (InvalidOperation, ValueError):
+        await message.answer("Enter a valid non-negative price with up to 2 decimal places.")
+        return
+    await state.update_data(price=value)
+    await state.set_state(ProductCreate.delivery_mode)
+    await message.answer("Delivery type? Reply AUTO for automatic stock delivery or MANUAL for admin delivery.")
+
+
+@dp.message(ProductCreate.delivery_mode)
+async def product_add_mode(message: Message, state: FSMContext) -> None:
+    mode = (message.text or "").strip().upper()
+    if mode not in {"AUTO", "MANUAL"}:
+        await message.answer("Reply AUTO or MANUAL.")
+        return
+    await state.update_data(delivery_mode=DeliveryMode.AUTO if mode == "AUTO" else DeliveryMode.MANUAL_ADMIN)
+    await state.set_state(ProductCreate.warranty_days)
+    await message.answer("Warranty duration in days (0 means no warranty; maximum 3650).")
+
+
+@dp.message(ProductCreate.warranty_days)
+async def product_add_warranty(message: Message, state: FSMContext) -> None:
+    try:
+        days = int((message.text or "").strip())
+        if days < 0 or days > 3650:
+            raise ValueError
+    except ValueError:
+        await message.answer("Enter a whole number from 0 to 3650 days.")
+        return
+    await state.update_data(warranty_days=days)
+    await state.set_state(ProductCreate.description)
+    await message.answer("Send the product description, or '-' for none.")
+
+
+@dp.message(ProductCreate.description)
+async def product_add_description(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    if len(value) > 10000:
+        await message.answer("Description must be 10,000 characters or fewer.")
+        return
+    await state.update_data(description="" if value == "-" else value)
+    await state.set_state(ProductCreate.instructions)
+    await message.answer("Send delivery/redeem instructions, or '-' for none.")
+
+
+@dp.message(ProductCreate.instructions)
+async def product_add_instructions(message: Message, state: FSMContext) -> None:
+    value = (message.text or "").strip()
+    if len(value) > 2800:
+        await message.answer("Instructions must be 2,800 characters or fewer.")
+        return
+    await state.update_data(instructions="" if value == "-" else value)
+    await state.set_state(ProductCreate.category)
+    await message.answer("Enter an existing category name, or '-' to leave it uncategorized.")
+
+
+@dp.message(ProductCreate.category)
+async def product_add_category(message: Message, state: FSMContext) -> None:
+    category_name = (message.text or "").strip()
+    category_id = None
+    if category_name != "-":
+        async with SessionLocal() as session:
+            category = await session.scalar(select(Category).where(
+                func.lower(Category.name) == category_name.lower(), Category.is_active.is_(True)))
+            if not category:
+                await message.answer("No active category with that name. Enter an existing name or '-' to skip.")
+                return
+            category_id = category.id
+    await state.update_data(category_id=category_id)
+    await state.set_state(ProductCreate.stock)
+    await message.answer("For AUTO products, paste initial stock one item per line. For MANUAL products or no stock, send '-'.")
+
+
+@dp.message(ProductCreate.stock)
+async def product_add_stock(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    stock_text = (message.text or "").strip()
+    stock = [] if stock_text == "-" else [line.strip() for line in stock_text.splitlines() if line.strip()]
+    if data["delivery_mode"] == DeliveryMode.AUTO and not stock:
+        # Empty stock is valid; the product will appear as out of stock until stocked.
+        pass
+    elif data["delivery_mode"] == DeliveryMode.MANUAL_ADMIN and stock:
+        await message.answer("Manual products do not use automatic stock. Send '-' to finish, then you can add a product description/instructions.")
+        return
+    if len(stock) > 500 or any(len(item) > 10000 for item in stock):
+        await message.answer("Stock is limited to 500 lines, 10,000 characters per item.")
+        return
+    if not message.from_user:
+        await state.clear()
+        return
+    admin_id = await _product_admin(message.from_user.id)
+    if not admin_id:
+        await state.clear()
+        await message.answer("Access denied.")
+        return
+    try:
+        async with SessionLocal() as session, session.begin():
+            product = Product(category_id=data["category_id"], name=data["name"], description=data["description"],
+                              delivery_instructions=data["instructions"], price=data["price"], currency="USD",
+                              delivery_mode=data["delivery_mode"], warranty_days=data["warranty_days"], is_active=True)
+            session.add(product)
+            await session.flush()
+            added, seen = 0, set()
+            for item in stock:
+                fingerprint = inventory_fingerprint(item)
+                if fingerprint in seen or await session.scalar(select(InventoryItem.id).where(InventoryItem.payload_fingerprint == fingerprint)):
+                    continue
+                await add_inventory_item(session, product.id, item)
+                seen.add(fingerprint)
+                added += 1
+            session.add(AuditLog(admin_id=admin_id, action="product.create.telegram", entity_type="product",
+                                 entity_id=str(product.id), details={"name": product.name, "stock_added": added}))
+            await _queue_bot_product_notice(session, admin_id, product,
+                f"🆕 New product: {product.name}\n🛡 Warranty: {format_warranty(product.warranty_days)}\n💵 Price: ${product.price:.2f}\n📦 Stock: {added}", "details")
+            product_name, product_id = product.name, product.id
+    except (RuntimeError, ValueError) as exc:
+        await message.answer(f"Could not create product: {escape(str(exc))}")
+        return
+    await state.clear()
+    await message.answer(f"✅ Created <b>{escape(product_name)}</b>\nID: <code>{product_id}</code>\nStock added: {added}", parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("product-admin:open:"))
+async def product_admin_open(query: CallbackQuery) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    try:
+        product_id = UUID(query.data.rsplit(":", 1)[1])
+    except ValueError:
+        await query.answer("Invalid product", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        product = await session.get(Product, product_id)
+        available = await session.scalar(select(func.count()).select_from(InventoryItem).where(
+            InventoryItem.product_id == product_id, InventoryItem.status == InventoryStatus.AVAILABLE)) or 0
+    if not product:
+        await query.answer("Product not found", show_alert=True)
+        return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Edit details", callback_data=f"product-admin:edit:{product.id}"),
+         InlineKeyboardButton(text="📦 Manage stock", callback_data=f"product-admin:stock:{product.id}")],
+        [InlineKeyboardButton(text="Disable product" if product.is_active else "Enable product", callback_data=f"product-admin:toggle:{product.id}")],
+        [InlineKeyboardButton(text="‹ Products", callback_data="product-admin:list")],
+    ])
+    await query.message.answer(
+        f"<b>{escape(product.name)}</b>\nPrice: ${product.price:.2f}\nMode: {product.delivery_mode.value}\n"
+        f"Warranty: {format_warranty(product.warranty_days)}\nStock: {available}\nStatus: {'Active' if product.is_active else 'Disabled'}\n\n"
+        f"ID: <code>{product.id}</code>", reply_markup=keyboard, parse_mode="HTML")
+    await query.answer()
+
+
+@dp.callback_query(F.data == "product-admin:list")
+async def product_admin_list(query: CallbackQuery) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        products = (await session.scalars(select(Product).order_by(Product.name).limit(50))).all()
+    await query.message.answer("🛠 <b>Products</b> · Tap one to manage it", reply_markup=_admin_product_keyboard(products), parse_mode="HTML")
+    await query.answer()
+
+
+@dp.callback_query(F.data.startswith("product-admin:toggle:"))
+async def product_admin_toggle(query: CallbackQuery) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    product_id = UUID(query.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session, session.begin():
+        product = await session.scalar(select(Product).where(Product.id == product_id).with_for_update())
+        if product:
+            product.is_active = not product.is_active
+            admin_id = await _product_admin(query.from_user.id)
+            session.add(AuditLog(admin_id=admin_id, action="product.status.telegram", entity_type="product",
+                                 entity_id=str(product.id), details={"is_active": product.is_active}))
+            name, active = product.name, product.is_active
+        else:
+            name, active = None, False
+    if name is None:
+        await query.answer("Product not found", show_alert=True)
+    else:
+        await query.answer("Product enabled" if active else "Product disabled")
+        await query.message.answer(f"{escape(name)} is now {'active' if active else 'disabled'}.")
+
+
+@dp.callback_query(F.data.startswith("product-admin:edit:"))
+async def product_admin_edit_start(query: CallbackQuery, state: FSMContext) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    product_id = UUID(query.data.rsplit(":", 1)[1])
+    async with SessionLocal() as session:
+        product = await session.get(Product, product_id)
+    if not product:
+        await query.answer("Product not found", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(product_id=str(product.id), edits={}, fields=["name", "price", "delivery_mode", "warranty_days", "description", "delivery_instructions"])
+    await state.set_state(ProductEdit.field)
+    await query.message.answer(
+        "Edit product fields one at a time. Send '-' to keep the current value.\n\n"
+        f"Current name: {product.name}\nCurrent price: {product.price}\nMode: {product.delivery_mode.value}\n"
+        f"Warranty days: {product.warranty_days}\nDescription: {product.description or '(empty)'}\n"
+        f"Instructions: {product.delivery_instructions or '(empty)'}\n\nEnter the new name, or '-'.")
+    await query.answer()
+
+
+@dp.message(ProductEdit.field)
+async def product_admin_edit_field(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    fields = data["fields"]
+    index = len(data.get("edits", {}))
+    # Keep a separate cursor so skipped values also advance.
+    index = data.get("field_index", 0)
+    field = fields[index]
+    value = (message.text or "").strip()
+    edits = data.get("edits", {})
+    if value != "-":
+        if field == "name":
+            if not value or len(value) > 180:
+                await message.answer("Name must be 1–180 characters.")
+                return
+            edits[field] = value
+        elif field == "price":
+            try:
+                price = Decimal(value)
+                if not price.is_finite() or price < 0 or price.as_tuple().exponent < -2:
+                    raise ValueError
+                edits[field] = price
+            except (InvalidOperation, ValueError):
+                await message.answer("Enter a non-negative price with up to 2 decimal places.")
+                return
+        elif field == "delivery_mode":
+            mode = value.upper()
+            if mode not in {"AUTO", "MANUAL"}:
+                await message.answer("Reply AUTO or MANUAL.")
+                return
+            edits[field] = DeliveryMode.AUTO if mode == "AUTO" else DeliveryMode.MANUAL_ADMIN
+        elif field == "warranty_days":
+            try:
+                days = int(value)
+                if days < 0 or days > 3650:
+                    raise ValueError
+                edits[field] = days
+            except ValueError:
+                await message.answer("Enter a whole number from 0 to 3650.")
+                return
+        else:
+            limit = 10000 if field == "description" else 2800
+            if len(value) > limit:
+                await message.answer(f"This field is limited to {limit} characters.")
+                return
+            edits[field] = "" if value == "(empty)" else value
+    index += 1
+    if index < len(fields):
+        await state.update_data(edits=edits, field_index=index)
+        await message.answer(f"Enter the new {fields[index].replace('_', ' ')}, or '-' to keep it.")
+        return
+    admin_id = await _product_admin(message.from_user.id) if message.from_user else None
+    if not admin_id:
+        await state.clear()
+        await message.answer("Access denied.")
+        return
+    product_id = UUID(data["product_id"])
+    async with SessionLocal() as session, session.begin():
+        product = await session.scalar(select(Product).where(Product.id == product_id).with_for_update())
+        if not product:
+            await state.clear()
+            await message.answer("Product not found.")
+            return
+        for key, new_value in edits.items():
+            setattr(product, key, new_value)
+        session.add(AuditLog(admin_id=admin_id, action="product.update.telegram", entity_type="product",
+                             entity_id=str(product.id), details={"fields": list(edits)}))
+        product_name = product.name
+    await state.clear()
+    await message.answer(f"✅ Updated <b>{escape(product_name)}</b>.", parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("product-admin:stock:"))
+async def product_admin_stock(query: CallbackQuery) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    parts = query.data.split(":")
+    product_id = UUID(parts[2])
+    page = max(0, int(parts[3])) if len(parts) > 3 else 0
+    async with SessionLocal() as session:
+        product = await session.get(Product, product_id)
+        rows = (await session.scalars(select(InventoryItem).where(
+            InventoryItem.product_id == product_id, InventoryItem.status == InventoryStatus.AVAILABLE
+        ).order_by(InventoryItem.created_at.desc()).offset(page * 10).limit(10))).all()
+        total = await session.scalar(select(func.count()).select_from(InventoryItem).where(
+            InventoryItem.product_id == product_id, InventoryItem.status == InventoryStatus.AVAILABLE)) or 0
+        values = [(row.id, decrypt_inventory(row.encrypted_payload)) for row in rows]
+    if not product:
+        await query.answer("Product not found", show_alert=True)
+        return
+    keyboard_rows = [[InlineKeyboardButton(text=f"Edit stock #{i+1}", callback_data=f"pa:se:{item_id.hex}"),
+                       InlineKeyboardButton(text="Delete", callback_data=f"pa:sd:{item_id.hex}")]
+                      for i, (item_id, _) in enumerate(values)]
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton(text="‹ Previous", callback_data=f"product-admin:stock:{product_id}:{page-1}"))
+    if (page + 1) * 10 < total:
+        navigation.append(InlineKeyboardButton(text="Next ›", callback_data=f"product-admin:stock:{product_id}:{page+1}"))
+    if navigation:
+        keyboard_rows.append(navigation)
+    keyboard_rows.append([InlineKeyboardButton(text="➕ Add stock", callback_data=f"product-admin:stock-add:{product_id}")])
+    await query.message.answer(f"📦 <b>{escape(product.name)}</b> · available stock {total} · page {page+1}\n\n"+
+        ("\n".join(f"{i}. <code>{escape(value[:80])}{'…' if len(value)>80 else ''}</code>" for i, (_, value) in enumerate(values,1)) or "No available stock."),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard_rows), parse_mode="HTML")
+    await query.answer()
+
+
+@dp.callback_query(F.data.startswith("product-admin:stock-add:"))
+async def product_admin_stock_add_start(query: CallbackQuery, state: FSMContext) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    product_id = query.data.rsplit(":", 1)[1]
+    async with SessionLocal() as session:
+        product = await session.get(Product, UUID(product_id))
+    if not product or product.delivery_mode != DeliveryMode.AUTO:
+        await query.answer("Automatic stock is only for AUTO products", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(product_id=product_id)
+    await state.set_state(StockAdd.items)
+    await query.message.answer("Paste stock items, one per line (up to 500). Duplicates are skipped. Send /cancel to stop.")
+    await query.answer()
+
+
+@dp.message(StockAdd.items)
+async def product_admin_stock_add_finish(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not await _product_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("Access denied.")
+        return
+    items = [line.strip() for line in (message.text or "").splitlines() if line.strip()]
+    if not items or len(items) > 500 or any(len(item) > 10000 for item in items):
+        await message.answer("Paste 1–500 non-empty lines (maximum 10,000 characters each).")
+        return
+    data = await state.get_data()
+    admin_id = await _product_admin(message.from_user.id)
+    added, available = 0, 0
+    async with SessionLocal() as session, session.begin():
+        product = await session.scalar(select(Product).where(Product.id == UUID(data["product_id"])).with_for_update())
+        if not product or product.delivery_mode != DeliveryMode.AUTO:
+            await state.clear()
+            await message.answer("Product not found or it is not an AUTO product.")
+            return
+        seen = set()
+        for value in items:
+            fingerprint = inventory_fingerprint(value)
+            if fingerprint in seen or await session.scalar(select(InventoryItem.id).where(InventoryItem.payload_fingerprint == fingerprint)):
+                continue
+            await add_inventory_item(session, product.id, value)
+            seen.add(fingerprint)
+            added += 1
+        available = await session.scalar(select(func.count()).select_from(InventoryItem).where(
+            InventoryItem.product_id == product.id, InventoryItem.status == InventoryStatus.AVAILABLE)) or 0
+        session.add(AuditLog(admin_id=admin_id, action="inventory.import.telegram", entity_type="product",
+                             entity_id=str(product.id), details={"added": added, "submitted": len(items)}))
+        if added and product.is_active:
+            await _queue_bot_product_notice(session, admin_id, product,
+                f"{product.name} warranty {format_warranty(product.warranty_days)}\n\n🟢 Added: {added}\n📦 Current stock: {available}\n💵 Price: ${product.price:.2f}", "buy")
+    await state.clear()
+    await message.answer(f"✅ Added {added} item(s); skipped {len(items)-added} duplicate(s). Available stock: {available}.")
+
+
+@dp.callback_query(F.data.startswith("pa:se:"))
+async def product_admin_stock_edit_start(query: CallbackQuery, state: FSMContext) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    item_id = UUID(hex=query.data.split(":", 2)[2])
+    async with SessionLocal() as session:
+        item = await session.scalar(select(InventoryItem).where(
+            InventoryItem.id == item_id, InventoryItem.status == InventoryStatus.AVAILABLE))
+        product_id = item.product_id if item else None
+        current = decrypt_inventory(item.encrypted_payload) if item else None
+    if current is None:
+        await query.answer("Available stock item not found", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(product_id=str(product_id), item_id=str(item_id))
+    await state.set_state(StockEdit.value)
+    await query.message.answer(f"Send the corrected stock value:\n\n<code>{escape(current[:150])}</code>", parse_mode="HTML")
+    await query.answer()
+
+
+@dp.message(StockEdit.value)
+async def product_admin_stock_edit_finish(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not await _product_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("Access denied.")
+        return
+    value = (message.text or "").strip()
+    if not value or len(value) > 10000:
+        await message.answer("Stock value must be 1–10,000 characters.")
+        return
+    data = await state.get_data()
+    admin_id = await _product_admin(message.from_user.id)
+    async with SessionLocal() as session, session.begin():
+        item = await session.scalar(select(InventoryItem).where(
+            InventoryItem.id == UUID(data["item_id"]), InventoryItem.product_id == UUID(data["product_id"])
+        ).with_for_update())
+        if not item or item.status != InventoryStatus.AVAILABLE:
+            await state.clear()
+            await message.answer("Only available stock can be edited.")
+            return
+        fingerprint = inventory_fingerprint(value)
+        duplicate = await session.scalar(select(InventoryItem.id).where(
+            InventoryItem.payload_fingerprint == fingerprint, InventoryItem.id != item.id))
+        if duplicate:
+            await message.answer("That stock value already exists. Send a different value.")
+            return
+        item.encrypted_payload, item.payload_fingerprint = encrypt_inventory(value), fingerprint
+        session.add(AuditLog(admin_id=admin_id, action="inventory.update.telegram", entity_type="inventory_item",
+                             entity_id=str(item.id), details={"product_id": data["product_id"]}))
+    await state.clear()
+    await message.answer("✅ Stock item updated.")
+
+
+@dp.callback_query(F.data.startswith("pa:sd:"))
+async def product_admin_stock_delete(query: CallbackQuery) -> None:
+    if not await _product_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    item_id = UUID(hex=query.data.split(":", 2)[2])
+    admin_id = await _product_admin(query.from_user.id)
+    async with SessionLocal() as session, session.begin():
+        item = await session.scalar(select(InventoryItem).where(InventoryItem.id == item_id).with_for_update())
+        if not item or item.status != InventoryStatus.AVAILABLE:
+            await query.answer("Only available stock can be deleted", show_alert=True)
+            return
+        product_id = str(item.product_id)
+        session.add(AuditLog(admin_id=admin_id, action="inventory.delete.telegram", entity_type="inventory_item",
+                             entity_id=str(item.id), details={"product_id": product_id}))
+        await session.delete(item)
+    await query.answer("Stock item deleted")
+    await query.message.answer("✅ Available stock item deleted.")
 
 
 @dp.message(Command("credit"))

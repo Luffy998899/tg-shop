@@ -188,7 +188,14 @@ async function proxyAdminRequest(request: NextRequest) {
     });
     const data = await upstream.json();
     return NextResponse.json(data, { status: upstream.status });
-  } catch {
+  } catch (error) {
+    // Keep auth headers and response bodies out of logs; the error message identifies
+    // connection failures and non-JSON upstream responses without exposing credentials.
+    console.error("[admin-api] upstream request failed", {
+      resource: resource ?? "unknown",
+      method: request.method,
+      error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    });
     return NextResponse.json({ error: "Could not reach the Nova Keys API." }, { status: 502 });
   }
 }

@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nova}
+      POSTGRES_USER: ${POSTGRES_USER:-nova}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redis_data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
+    restart: unless-stopped
+
+  bot:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    command: ["python", "-m", "app.bot.main"]
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+
+  payment-worker:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    command: ["python", "-m", "app.workers.payment_monitor"]
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+
+  broadcast-worker:
+    build: ./backend
+    env_file:
+      - path: .env
+        required: false
+    command: ["python", "-m", "app.workers.broadcast_worker"]
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+
+  test:
+    build: ./backend
+    profiles: ["test"]
+    env_file:
+      - path: .env
+        required: false
+    volumes: ["./backend/tests:/app/tests:ro"]
+    command: ["sh", "-c", "pip install --no-cache-dir '.[test]' && pytest -q /app/tests"]
+
+  admin-web:
+    build: ./admin-web
+    environment:
+      API_INTERNAL_URL: http://api:8000
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:?Set ADMIN_API_TOKEN in .env}
+    ports: ["3000:3000"]
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:

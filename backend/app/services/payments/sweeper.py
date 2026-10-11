@@ -75,10 +75,18 @@ def _broadcast(client: Web3, raw_hex: str) -> None:
         client.eth.send_raw_transaction(raw)
     except Exception as exc:
         message = str(exc).lower()
-        if not any(word in message for word in ("already known", "known transaction", "already imported")):
-            # Keep the exact signed bytes queued. A timeout does not prove that the
-            # node failed to accept the transaction; retrying identical bytes is safe.
-            raise
+        if any(word in message for word in ("already known", "known transaction", "already imported")):
+            return
+        if "nonce too low" in message:
+            # The transaction may already be mined while this RPC's receipt index
+            # is lagging. Keep its exact signed bytes queued and reconcile its hash
+            # against every configured RPC on the next pass.
+            tx_hash = Web3.to_hex(Web3.keccak(raw))
+            log.warning("BSC RPC reports nonce consumed for sweep tx %s; reconciling receipt across RPCs", tx_hash)
+            return
+        # Keep the exact signed bytes queued. A timeout does not prove that the
+        # node failed to accept the transaction; retrying identical bytes is safe.
+        raise
 
 
 def _sign_raw_transaction(client: Web3, account, transaction: dict) -> tuple[str, str]:
@@ -147,7 +155,7 @@ async def process_bsc_sweeps() -> None:
                 job_ids = [job.id for job in jobs]
             for job_id in job_ids:
                 try:
-                    await _progress_sweep(client, job_id, settings)
+                    await _progress_sweep(client, job_id, settings, receipt_clients=clients)
                 except Exception as exc:
                     log.exception("Deposit sweep %s deferred after %s", job_id, type(exc).__name__)
         finally:
@@ -155,7 +163,7 @@ async def process_bsc_sweeps() -> None:
             await lock_session.commit()
 
 
-async def _progress_sweep(client: Web3, sweep_id, settings) -> None:
+async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: list[Web3] | None = None) -> None:
     async with SessionLocal() as session:
         sweep = await session.get(DepositSweep, sweep_id)
         address = await session.get(DepositAddress, sweep.deposit_address_id) if sweep else None
@@ -176,10 +184,11 @@ async def _progress_sweep(client: Web3, sweep_id, settings) -> None:
     contract = _token_contract(client, settings)
     payer = _accounts(settings)
     treasury = _treasury_address(settings, payer)
+    receipt_clients = receipt_clients or [client]
     if status == "FUNDING":
         if not funding_hash or not funding_raw:
             raise RuntimeError("sweep funding transaction is missing its durable signed payload")
-        receipt = _receipt(client, funding_hash)
+        receipt = _receipt_from_clients(receipt_clients, funding_hash)
         if receipt is None:
             _broadcast(client, funding_raw)
             return
@@ -211,7 +220,7 @@ async def _progress_sweep(client: Web3, sweep_id, settings) -> None:
     if status == "SWEEPING":
         if not transfer_hash or not transfer_raw:
             raise RuntimeError("sweep transfer is missing its durable signed payload")
-        receipt = _receipt(client, transfer_hash)
+        receipt = _receipt_from_clients(receipt_clients, transfer_hash)
         if receipt is None:
             _broadcast(client, transfer_raw)
             return
@@ -225,7 +234,7 @@ async def _progress_sweep(client: Web3, sweep_id, settings) -> None:
 
     if status == "RETURNING_GAS":
         if gas_return_hash and gas_return_raw:
-            receipt = _receipt(client, gas_return_hash)
+            receipt = _receipt_from_clients(receipt_clients, gas_return_hash)
             if receipt is None:
                 _broadcast(client, gas_return_raw)
                 return
@@ -378,6 +387,15 @@ def _receipt(client: Web3, tx_hash: str):
         return client.eth.get_transaction_receipt(tx_hash)
     except Exception:
         return None
+
+
+def _receipt_from_clients(clients: list[Web3], tx_hash: str):
+    """Try each chain-validated RPC before deciding a transaction is absent."""
+    for client in clients:
+        receipt = _receipt(client, tx_hash)
+        if receipt is not None:
+            return receipt
+    return None
 
 
 def _confirmations(client: Web3, receipt) -> int:

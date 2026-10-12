@@ -60,6 +60,10 @@ class ProductStatusWrite(BaseModel):
 class ProductWrite(BaseModel):
     category_id: UUID | None = None
     name: str = Field(min_length=1, max_length=180)
+    emoji: str = Field(default="✨", min_length=1, max_length=16)
+    emoji_id: str = Field(default="", max_length=32)
+    restock_emoji: str = Field(default="✅", min_length=1, max_length=16)
+    restock_emoji_id: str = Field(default="", max_length=32)
     description: str = Field(default="", max_length=10000)
     delivery_instructions: str = Field(default="", max_length=2800)
     price: Decimal = Field(ge=0, max_digits=16, decimal_places=2)
@@ -73,6 +77,14 @@ class ProductWrite(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("Product name is required")
+        return value
+
+    @field_validator("emoji_id", "restock_emoji_id")
+    @classmethod
+    def valid_product_emoji_id(cls, value: str) -> str:
+        value = value.strip()
+        if value and not value.isdigit():
+            raise ValueError("Custom emoji IDs must contain digits only")
         return value
 
 
@@ -332,6 +344,7 @@ async def products(category_id: UUID | None = None, session: AsyncSession = Depe
         query = query.where(Product.category_id == category_id)
     rows = (await session.scalars(query)).all()
     return [{"id": str(p.id), "category_id": str(p.category_id) if p.category_id else None, "name": p.name,
+             "emoji": p.emoji, "emoji_id": p.emoji_id,
              "description": p.description, "delivery_instructions": p.delivery_instructions, "price": str(p.price), "currency": p.currency,
              "delivery_mode": p.delivery_mode.value} for p in rows]
 
@@ -1142,6 +1155,8 @@ async def admin_global_search(q: str = Query(min_length=2, max_length=100), sess
 
 def _admin_product_data(product: Product, inventory_count: int = 0) -> dict:
     return {"id": str(product.id), "category_id": str(product.category_id) if product.category_id else None, "name": product.name,
+            "emoji": product.emoji, "emoji_id": product.emoji_id,
+            "restock_emoji": product.restock_emoji, "restock_emoji_id": product.restock_emoji_id,
             "description": product.description, "delivery_instructions": product.delivery_instructions, "price": str(product.price), "currency": product.currency,
             "delivery_mode": product.delivery_mode.value, "warranty_days": product.warranty_days,
             "is_active": product.is_active, "inventory_count": inventory_count}

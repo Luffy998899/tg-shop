@@ -159,6 +159,13 @@ button { cursor:pointer; }
 .product-form textarea { min-height:100px; resize:vertical; line-height:1.5; }
 .product-form input:focus,.product-form select:focus,.product-form textarea:focus { border-color:#69bd91; box-shadow:0 0 0 3px #69bd911b; }
 .form-columns { display:grid; grid-template-columns:1fr 1fr; gap:13px; }
+.product-emoji-settings { display:grid; grid-template-columns:1fr 1fr; gap:14px; padding:14px; border:1px solid #2d3a33; border-radius:10px; background:#111814; }
+.product-emoji-settings section { display:grid; gap:9px; min-width:0; }
+.product-emoji-settings .panel-heading { margin:0; }
+.product-emoji-settings .panel-heading p { margin:4px 0 0; }
+.product-emoji-settings .form-columns { gap:9px; }
+.product-emoji-settings .text-button { justify-self:start; }
+@media(max-width:700px) { .product-emoji-settings { grid-template-columns:1fr; } }
 .modal-actions { display:flex; justify-content:flex-end; gap:9px; padding-top:8px; }
 .cancel-button { padding:10px 13px; background:#171e1a; }
 .danger-button { padding:10px 13px; border:1px solid #714342; border-radius:7px; background:#422625; color:#ffd2c8; font-size:11px; font-weight:700; }

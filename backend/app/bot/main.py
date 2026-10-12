@@ -4,6 +4,7 @@ import json
 import logging
 from math import ceil
 import re
+from html import unescape
 from io import BytesIO
 from decimal import Decimal, InvalidOperation
 from datetime import UTC, datetime, timedelta
@@ -29,7 +30,7 @@ from app.services.telegram_orders import delivered_order_message
 from app.services.payments.invoices import create_bep20_invoice, format_payment_amount
 from app.services.payments.addresses import get_or_create_bsc_deposit_address, register_bsc_webhook_address
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
-from app.services.catalog import TEMPLATE_KEY, format_warranty, load_product_notice_templates, product_added_notice, stock_added_notice
+from app.services.catalog import TEMPLATE_KEY, custom_emoji_markup, format_warranty, load_product_notice_templates, product_added_notice, stock_added_notice
 from app.services.wallet import post_wallet_transaction
 
 logging.basicConfig(level=logging.INFO)
@@ -38,11 +39,49 @@ invoice_timer_tasks: set[asyncio.Task] = set()
 REFERRAL_REWARD = Decimal("0.20")
 REFERRAL_CAP = Decimal("3.00")
 REFERRAL_LIMIT = 150
+CUSTOM_EMOJIS_ENABLED = True
+
+
+def _markup_has_custom_emoji(markup) -> bool:
+    if not markup:
+        return False
+    for field in ("inline_keyboard", "keyboard"):
+        rows = getattr(markup, field, None)
+        if rows and any(getattr(button, "icon_custom_emoji_id", None) for row in rows for button in row):
+            return True
+    return False
+
+
+def _markup_without_custom_emoji(markup):
+    if not markup:
+        return markup
+    for field in ("inline_keyboard", "keyboard"):
+        rows = getattr(markup, field, None)
+        if rows:
+            clean_rows = [[button.model_copy(update={"icon_custom_emoji_id": None})
+                           if getattr(button, "icon_custom_emoji_id", None) else button
+                           for button in row] for row in rows]
+            return markup.model_copy(update={field: clean_rows})
+    return markup
+
+
+async def _call_with_custom_emoji_fallback(call, text: str, kwargs: dict):
+    global CUSTOM_EMOJIS_ENABLED
+    try:
+        return await call(text, **kwargs)
+    except TelegramBadRequest:
+        markup = kwargs.get("reply_markup")
+        if not ("<tg-emoji" in text or _markup_has_custom_emoji(markup)):
+            raise
+        CUSTOM_EMOJIS_ENABLED = False
+        retry_kwargs = {**kwargs, "reply_markup": _markup_without_custom_emoji(markup)}
+        fallback_text = re.sub(r'<tg-emoji\s+emoji-id="\d+"[^>]*>(.*?)</tg-emoji>', r"\1", text, flags=re.DOTALL)
+        return await call(fallback_text, **retry_kwargs)
 
 
 async def _edit_if_changed(message: Message, text: str, **kwargs) -> None:
     try:
-        await message.edit_text(text, **kwargs)
+        await _call_with_custom_emoji_fallback(message.edit_text, text, kwargs)
     except TelegramBadRequest as exc:
         if "message is not modified" not in str(exc).lower():
             raise
@@ -60,6 +99,8 @@ class ProductCreate(StatesGroup):
     description = State()
     instructions = State()
     category = State()
+    product_emoji = State()
+    restock_emoji = State()
     stock = State()
 
 
@@ -84,8 +125,11 @@ def quick_menu(ui: dict) -> ReplyKeyboardMarkup:
     width = ui["buttons_per_row"]
     keyboard = []
     for start in range(0, min(len(buttons), 6), width):
-        keyboard.append([KeyboardButton(text=f"{item.get('emoji', '')} {item['quick_label']}".strip(),
-                                        style=item.get("style") or None)
+        keyboard.append([KeyboardButton(
+            text=(item["quick_label"] if CUSTOM_EMOJIS_ENABLED and item.get("emoji_id")
+                  else f"{item.get('emoji', '')} {item['quick_label']}".strip()),
+            icon_custom_emoji_id=(item.get("emoji_id") if CUSTOM_EMOJIS_ENABLED else None) or None,
+            style=item.get("style") or None)
                          for item in buttons[start:start + width]])
     return ReplyKeyboardMarkup(
         keyboard=keyboard,
@@ -103,7 +147,9 @@ def icon_button(text: str, key: str, *, callback_data: str | None = None,
         kwargs["callback_data"] = callback_data
     if url is not None:
         kwargs["url"] = url
-    if fallback_emoji:
+    if emoji_id and CUSTOM_EMOJIS_ENABLED:
+        kwargs["icon_custom_emoji_id"] = emoji_id
+    elif fallback_emoji:
         kwargs["text"] = f"{fallback_emoji} {text}"
     if style:
         kwargs["style"] = style
@@ -137,9 +183,10 @@ def inline_menu(ui: dict) -> InlineKeyboardMarkup:
 
 
 def menu_icon_id(ui: dict, key: str) -> str | None:
-    # Use ordinary Unicode emoji throughout the bot so no custom animated emoji
-    # are sent, even if an older Bot Studio setting still contains custom IDs.
-    return None
+    if not CUSTOM_EMOJIS_ENABLED:
+        return None
+    return next((button.get("emoji_id") for button in ui["buttons"]
+                 if button.get("id") == key and str(button.get("emoji_id", "")).isdigit()), None)
 
 
 def menu_icon_emoji(ui: dict, key: str) -> str:
@@ -155,7 +202,8 @@ def _product_item_rows(products: list[Product], stock_counts: dict, ui: dict, sc
         available = stock_counts.get(product.id, 0)
         style = "success" if product.delivery_mode.value != "AUTO" or available else "danger"
         rows.append([icon_button(label, "shop", callback_data=f"product:{product.id}:{scope}", style=style,
-                                 emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop"))])
+                                 emoji_id=product.emoji_id or menu_icon_id(ui, "shop"),
+                                 fallback_emoji=product.emoji or menu_icon_emoji(ui, "shop"))])
     return rows
 
 
@@ -173,7 +221,12 @@ def welcome_text(name: str, ui: dict) -> str:
     style = ui.get("text_style", "standard")
 
     def render_emojis(value: str) -> str:
-        return escape(value)
+        rendered = escape(value)
+        for item in sorted(ui.get("text_emojis", []), key=lambda entry: len(entry.get("emoji", "")), reverse=True):
+            emoji, emoji_id = item.get("emoji", ""), str(item.get("emoji_id", ""))
+            if CUSTOM_EMOJIS_ENABLED and emoji and emoji_id.isdigit():
+                rendered = rendered.replace(escape(emoji), f'<tg-emoji emoji-id="{emoji_id}">{escape(emoji)}</tg-emoji>')
+        return rendered
 
     def format_text(value: str) -> str:
         safe = render_emojis(value)
@@ -335,9 +388,14 @@ async def start(message: Message, command: CommandObject) -> None:
                 session.add(Wallet(user_id=user.id))
     async with SessionLocal() as session:
         ui = await load_bot_ui(session)
-    await message.answer(welcome_text(name, ui), reply_markup=inline_menu(ui), parse_mode="HTML")
+    await _call_with_custom_emoji_fallback(
+        message.answer, welcome_text(name, ui),
+        {"reply_markup": inline_menu(ui), "parse_mode": "HTML"},
+    )
     if ui["quick_menu_enabled"]:
-        await message.answer("Quick menu", reply_markup=quick_menu(ui))
+        await _call_with_custom_emoji_fallback(
+            message.answer, "Quick menu", {"reply_markup": quick_menu(ui)},
+        )
 
 
 @dp.message(Command("shop"))
@@ -721,7 +779,8 @@ async def _show_all_product_page(target, *, page: int) -> None:
         style = "success" if product.delivery_mode.value != "AUTO" or counts[product.id] else "danger"
         rows.append([icon_button(f"{name} · ${product.price:.2f} · 📦 {stock}", "shop",
                                  callback_data=f"product:{product.id}:a", style=style,
-                                 emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop"))])
+                                 emoji_id=product.emoji_id or menu_icon_id(ui, "shop"),
+                                 fallback_emoji=product.emoji or menu_icon_emoji(ui, "shop"))])
     pages = max(1, (total + 9) // 10)
     if pages > 1:
         nav = []
@@ -789,7 +848,7 @@ async def product_callback(query: CallbackQuery) -> None:
          icon_button("Home", "home", callback_data="home", emoji_id=menu_icon_id(ui, "home"), fallback_emoji=menu_icon_emoji(ui, "home"))],
     ])
     detail_text = (
-        f"<b>{escape(product.name)}</b>\n\n"
+        f"<b>{custom_emoji_markup(product.emoji, product.emoji_id)} {escape(product.name)}</b>\n\n"
         "<blockquote>"
         f"<b>Price:</b> ${product.price:.2f}\n"
         f"<b>Warranty:</b> {escape(format_warranty(product.warranty_days))}\n"
@@ -977,10 +1036,13 @@ async def _begin_product_notice_template(message: Message, state: FSMContext, ki
     await state.clear()
     await state.update_data(template_kind=kind)
     await state.set_state(ProductNoticeTemplate.waiting)
+    specific_emoji = "{product_emoji}" if kind == "product" else "{restock_emoji}"
     await message.answer(
-        "Send the announcement message in the layout you want to save. "
-        "Placeholders: {product_name}, {added}, {stock}, {warranty}, {price}.\n"
-        "Text formatting and emojis are kept. Send /cancel to stop."
+        f"Send the announcement message in the layout you want to save. "
+        f"Required: {{product_name}}, {{stock}}, {{warranty}}, {{price}}" +
+        (", {added}" if kind == "restock" else "") +
+        f". Optional: {specific_emoji}. Product and restock icons are inserted automatically where needed.\n"
+        "Text formatting and custom emojis are kept. Send /cancel to stop."
     )
 
 
@@ -1007,15 +1069,12 @@ async def save_product_notice_template(message: Message, state: FSMContext) -> N
     if len(template) > 3500:
         await message.answer("That layout is too long. Keep it under 3,500 characters and send it again.")
         return
-    # Preserve a custom emoji's visible fallback character without embedding an
-    # animated/custom emoji entity in every automated announcement.
-    template = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", template, flags=re.DOTALL)
     data = await state.get_data()
     kind = data.get("template_kind")
     required = {"product_name", "stock", "warranty", "price"}
     if kind == "restock":
         required.add("added")
-    present = {name for name in ("product_name", "added", "stock", "warranty", "price")
+    present = {name for name in ("product_name", "product_emoji", "restock_emoji", "added", "stock", "warranty", "price")
                if "{" + name + "}" in template}
     missing = sorted(required - present)
     if missing:
@@ -1159,6 +1218,44 @@ async def product_add_category(message: Message, state: FSMContext) -> None:
                 return
             category_id = category.id
     await state.update_data(category_id=category_id)
+    await state.set_state(ProductCreate.product_emoji)
+    await message.answer("Send the product emoji (standard or custom), or '-' for ✨.")
+
+
+def _read_product_emoji(message: Message, default: str) -> tuple[str, str]:
+    formatted = message.html_text or ""
+    match = re.search(r'<tg-emoji\s+emoji-id="(\d+)"[^>]*>(.*?)</tg-emoji>', formatted, flags=re.DOTALL)
+    if match:
+        fallback = unescape(re.sub(r"<[^>]+>", "", match.group(2))).strip()
+        return (fallback or default)[:16], match.group(1)
+    value = (message.text or "").strip()
+    if value in {"", "-"}:
+        return default, ""
+    if len(value) > 16:
+        raise ValueError("Send one emoji (up to 16 characters) or '-'.")
+    return value, ""
+
+
+@dp.message(ProductCreate.product_emoji)
+async def product_add_product_emoji(message: Message, state: FSMContext) -> None:
+    try:
+        emoji, emoji_id = _read_product_emoji(message, "✨")
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.update_data(emoji=emoji, emoji_id=emoji_id)
+    await state.set_state(ProductCreate.restock_emoji)
+    await message.answer("Send this product's restock emoji (standard or custom), or '-' for ✅.")
+
+
+@dp.message(ProductCreate.restock_emoji)
+async def product_add_restock_emoji(message: Message, state: FSMContext) -> None:
+    try:
+        emoji, emoji_id = _read_product_emoji(message, "✅")
+    except ValueError as exc:
+        await message.answer(str(exc))
+        return
+    await state.update_data(restock_emoji=emoji, restock_emoji_id=emoji_id)
     await state.set_state(ProductCreate.stock)
     await message.answer("For AUTO products, paste initial stock one item per line. For MANUAL products or no stock, send '-'.")
 
@@ -1189,7 +1286,10 @@ async def product_add_stock(message: Message, state: FSMContext) -> None:
         async with SessionLocal() as session, session.begin():
             product = Product(category_id=data["category_id"], name=data["name"], description=data["description"],
                               delivery_instructions=data["instructions"], price=data["price"], currency="USD",
-                              delivery_mode=data["delivery_mode"], warranty_days=data["warranty_days"], is_active=True)
+                              delivery_mode=data["delivery_mode"], warranty_days=data["warranty_days"], is_active=True,
+                              emoji=data.get("emoji", "✨"), emoji_id=data.get("emoji_id", ""),
+                              restock_emoji=data.get("restock_emoji", "✅"),
+                              restock_emoji_id=data.get("restock_emoji_id", ""))
             session.add(product)
             await session.flush()
             added, seen = 0, set()

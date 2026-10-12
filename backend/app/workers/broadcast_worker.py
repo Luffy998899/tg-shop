@@ -1,8 +1,10 @@
 import asyncio
+import re
 import logging
 from datetime import UTC, datetime, timedelta
 
 from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 
@@ -58,11 +60,32 @@ async def deliver_pending(bot: Bot) -> None:
             if product:
                 callback = f"product:{product.id}:a" if product_action == "details" else f"buy:{product.id}:1"
                 label = "View product" if product_action == "details" else "🛒 Buy now"
-                markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=callback)]])
-            await bot.send_message(
-                telegram_id, message, reply_markup=markup,
-                parse_mode="HTML" if product else None,
-            )
+                custom_id = product.emoji_id if product_action == "details" else product.restock_emoji_id
+                fallback = product.emoji if product_action == "details" else product.restock_emoji
+                button_kwargs = {"text": label, "callback_data": callback}
+                if custom_id and str(custom_id).isdigit():
+                    button_kwargs["icon_custom_emoji_id"] = custom_id
+                elif fallback:
+                    button_kwargs["text"] = f"{fallback} {label}"
+                markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(**button_kwargs)]])
+            try:
+                await bot.send_message(
+                    telegram_id, message, reply_markup=markup,
+                    parse_mode="HTML" if product else None,
+                )
+            except TelegramBadRequest:
+                if not product:
+                    raise
+                # Custom emoji require Telegram Premium on the bot owner's account.
+                # If unavailable, retry using each emoji's visible fallback text.
+                fallback_message = re.sub(r'<tg-emoji\s+emoji-id="\d+"[^>]*>(.*?)</tg-emoji>', r"\1", message, flags=re.DOTALL)
+                callback = f"product:{product.id}:a" if product_action == "details" else f"buy:{product.id}:1"
+                fallback = product.emoji if product_action == "details" else product.restock_emoji
+                label = "View product" if product_action == "details" else "🛒 Buy now"
+                fallback_markup = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text=f"{fallback} {label}" if fallback else label, callback_data=callback)
+                ]])
+                await bot.send_message(telegram_id, fallback_message, reply_markup=fallback_markup, parse_mode="HTML")
             result = "SENT"
         except Exception as exc:
             log.warning("Broadcast delivery failed (%s)", type(exc).__name__)

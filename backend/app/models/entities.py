@@ -90,6 +90,10 @@ class Product(Base, IDMixin, TimestampMixin):
     __tablename__ = "products"
     category_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("categories.id", ondelete="RESTRICT"), index=True, nullable=True)
     name: Mapped[str] = mapped_column(String(180))
+    emoji: Mapped[str] = mapped_column(String(16), default="✨", nullable=False)
+    emoji_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    restock_emoji: Mapped[str] = mapped_column(String(16), default="✅", nullable=False)
+    restock_emoji_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
     description: Mapped[str] = mapped_column(Text, default="")
     delivery_instructions: Mapped[str] = mapped_column(Text, default="", nullable=False)
     price: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)

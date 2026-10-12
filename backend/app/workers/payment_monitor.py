@@ -14,8 +14,7 @@ from app.core.db import SessionLocal
 from app.models.entities import DepositAddress, DepositInvoice, InvoiceStatus, Setting, User, Wallet, BlockchainTransaction, Order, OrderItem, Product, WalletTransaction
 from app.services.payments.bep20 import decode_transfer_log, transfer_topics
 from app.services.wallet import post_wallet_transaction
-from app.services.orders import purchase_product
-from app.services.inventory import encrypt_inventory, decrypt_inventory
+from app.services.inventory import decrypt_inventory
 from app.services.telegram_orders import delivered_order_message
 from app.services.payments.sweeper import process_bsc_sweeps
 
@@ -325,16 +324,8 @@ async def _credit_if_confirmed(session, invoice, confirmations: int, threshold: 
     await post_wallet_transaction(session, wallet.id, amount=invoice.credit_amount, kind="DEPOSIT",
                                   reference=invoice.public_code, idempotency_key=key)
     invoice.status = InvoiceStatus.CREDITED
-    if invoice.checkout_product_id and invoice.checkout_quantity:
-        try:
-            async with session.begin_nested():
-                order, delivered = await purchase_product(
-                    session, invoice.user_id, invoice.checkout_product_id, invoice.checkout_quantity)
-                if delivered:
-                    order.delivery_content = encrypt_inventory("\n\n".join(delivered))
-                invoice.checkout_order_id = order.id
-        except ValueError as exc:
-            log.warning("Checkout invoice %s credited to wallet; order could not be placed: %s", invoice.public_code, exc)
+    # Checkout-linked invoices from older bot versions are treated as deposits.
+    # Product orders are now placed only through the wallet checkout flow.
 
 
 async def _send_pending_credit_notifications() -> None:

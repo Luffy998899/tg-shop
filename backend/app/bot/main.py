@@ -1,7 +1,9 @@
 import asyncio
 from html import escape
+import json
 import logging
 from math import ceil
+import re
 from io import BytesIO
 from decimal import Decimal, InvalidOperation
 from datetime import UTC, datetime, timedelta
@@ -21,13 +23,13 @@ from sqlalchemy.orm import selectinload
 from app.core.config import get_settings
 from app.core.bot_ui import load_bot_ui
 from app.core.db import SessionLocal
-from app.models.entities import Admin, AdminRole, AuditLog, Broadcast, BroadcastDelivery, Category, DeliveryMode, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, User, Wallet
+from app.models.entities import Admin, AdminRole, AuditLog, Broadcast, BroadcastDelivery, Category, DeliveryMode, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, Setting, User, Wallet
 from app.services.orders import purchase_product
 from app.services.telegram_orders import delivered_order_message
 from app.services.payments.invoices import create_bep20_invoice, format_payment_amount
 from app.services.payments.addresses import get_or_create_bsc_deposit_address, register_bsc_webhook_address
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
-from app.services.catalog import format_warranty
+from app.services.catalog import TEMPLATE_KEY, format_warranty, load_product_notice_templates, product_added_notice, stock_added_notice
 from app.services.wallet import post_wallet_transaction
 
 logging.basicConfig(level=logging.INFO)
@@ -73,12 +75,16 @@ class StockAdd(StatesGroup):
     items = State()
 
 
+class ProductNoticeTemplate(StatesGroup):
+    waiting = State()
+
+
 def quick_menu(ui: dict) -> ReplyKeyboardMarkup:
     buttons = [item for item in ui["buttons"] if item.get("enabled") and item.get("action") != "url"]
     width = ui["buttons_per_row"]
     keyboard = []
     for start in range(0, min(len(buttons), 6), width):
-        keyboard.append([KeyboardButton(text=(item["quick_label"] if item.get("emoji_id") else f"{item.get('emoji', '')} {item['quick_label']}").strip(), icon_custom_emoji_id=item.get("emoji_id") or None,
+        keyboard.append([KeyboardButton(text=f"{item.get('emoji', '')} {item['quick_label']}".strip(),
                                         style=item.get("style") or None)
                          for item in buttons[start:start + width]])
     return ReplyKeyboardMarkup(
@@ -97,10 +103,7 @@ def icon_button(text: str, key: str, *, callback_data: str | None = None,
         kwargs["callback_data"] = callback_data
     if url is not None:
         kwargs["url"] = url
-    emoji_id = emoji_id or get_settings().custom_emoji_ids.get(key)
-    if emoji_id:
-        kwargs["icon_custom_emoji_id"] = emoji_id
-    elif fallback_emoji:
+    if fallback_emoji:
         kwargs["text"] = f"{fallback_emoji} {text}"
     if style:
         kwargs["style"] = style
@@ -134,7 +137,9 @@ def inline_menu(ui: dict) -> InlineKeyboardMarkup:
 
 
 def menu_icon_id(ui: dict, key: str) -> str | None:
-    return next((button.get("emoji_id") for button in ui["buttons"] if button.get("id") == key and button.get("emoji_id")), None)
+    # Use ordinary Unicode emoji throughout the bot so no custom animated emoji
+    # are sent, even if an older Bot Studio setting still contains custom IDs.
+    return None
 
 
 def menu_icon_emoji(ui: dict, key: str) -> str:
@@ -168,16 +173,7 @@ def welcome_text(name: str, ui: dict) -> str:
     style = ui.get("text_style", "standard")
 
     def render_emojis(value: str) -> str:
-        rendered = escape(value)
-        mappings = sorted(
-            (item for item in ui.get("text_emojis", [])
-             if item.get("emoji") and str(item.get("emoji_id", "")).isdigit()),
-            key=lambda item: len(item["emoji"]), reverse=True,
-        )
-        for item in mappings:
-            emoji = escape(item["emoji"])
-            rendered = rendered.replace(emoji, f'<tg-emoji emoji-id="{item["emoji_id"]}">{emoji}</tg-emoji>')
-        return rendered
+        return escape(value)
 
     def format_text(value: str) -> str:
         safe = render_emojis(value)
@@ -436,7 +432,7 @@ async def wallet_callback(query: CallbackQuery) -> None:
         [InlineKeyboardButton(text="➕ Add funds · USDT BEP20", callback_data="wallet:funds")],
         [InlineKeyboardButton(text="🏠 Home", callback_data="home")],
     ])
-    await query.message.edit_text(f"💰 Wallet balance: ${format_wallet_balance(balance)}", reply_markup=keyboard)
+    await _edit_if_changed(query.message, f"💰 Wallet balance: ${format_wallet_balance(balance)}", reply_markup=keyboard)
     await query.answer()
 
 
@@ -465,7 +461,7 @@ async def choose_deposit(query: CallbackQuery) -> None:
         [InlineKeyboardButton(text="📋 Copy Address", copy_text=CopyTextButton(text=deposit_address))],
         [InlineKeyboardButton(text="⬅️ Back", callback_data="wallet:home"), InlineKeyboardButton(text="🏠 Home", callback_data="home")],
     ])
-    await query.message.edit_text(
+    await _edit_if_changed(query.message,
         "💰 <b>Deposit via USDT (BEP20)</b>\n\n"
         "Min deposit: 0.01 USDT\nMax per transfer: 10,000 USDT\n\n"
         "Send USDT on BNB Smart Chain to your personal deposit address:\n\n"
@@ -525,7 +521,7 @@ async def referrals_callback(query: CallbackQuery) -> None:
             "Only new customers who open the bot with your link count."
         )
     markup = InlineKeyboardMarkup(inline_keyboard=[[icon_button("⌂ Home", "home", callback_data="home")]])
-    await query.message.edit_text(text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
+    await _edit_if_changed(query.message, text, reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True)
     await query.answer()
 
 
@@ -644,6 +640,7 @@ async def help_command(message: Message) -> None:
                 text += "\n/credit @username amount [reason] · Credit a wallet"
             if "*" in permissions or "products:manage" in permissions:
                 text += "\n/products · Manage products and stock\n/product_add · Create a product"
+                text += "\n/set_product_format · Set product announcement layout\n/set_restock_format · Set restock layout"
     await message.answer(text + "\n\nSupport: @" + get_settings().support_username)
 
 
@@ -748,6 +745,20 @@ async def noop_page(query: CallbackQuery) -> None:
     await query.answer()
 
 
+@dp.callback_query(F.data.startswith("wallet:short:"))
+async def wallet_shortfall_notice(query: CallbackQuery) -> None:
+    raw_amount = query.data.split(":", 2)[2]
+    try:
+        shortfall = format_wallet_balance(Decimal(raw_amount))
+    except (InvalidOperation, ValueError):
+        await query.answer("Please deposit funds into your wallet before checking out.", show_alert=True)
+        return
+    await query.answer(
+        f"Your wallet is short by ${shortfall}. Deposit at least ${shortfall} from Wallet → Deposit, then return here to complete your purchase.",
+        show_alert=True,
+    )
+
+
 @dp.callback_query(F.data.startswith("product:"))
 async def product_callback(query: CallbackQuery) -> None:
     _, product_id, *scope = query.data.split(":")
@@ -795,7 +806,7 @@ async def product_callback(query: CallbackQuery) -> None:
             "<i>Follow these steps carefully:</i>\n"
             f"<blockquote>{escape(product.delivery_instructions.strip())}</blockquote>"
         )
-    await query.message.edit_text(detail_text, reply_markup=markup, parse_mode="HTML")
+    await _edit_if_changed(query.message, detail_text, reply_markup=markup, parse_mode="HTML")
     await query.answer()
 
 
@@ -827,13 +838,16 @@ async def buy_callback(query: CallbackQuery) -> None:
     if balance >= total:
         choices.append([icon_button(f"Pay from wallet · ${total:.2f}", "wallet", callback_data=f"checkout:wallet:{product.id}:{qty}", style="success", emoji_id=menu_icon_id(ui, "wallet"), fallback_emoji=menu_icon_emoji(ui, "wallet"))])
     else:
-        choices.append([InlineKeyboardButton(text=f"Wallet ${format_wallet_balance(balance)} · ${format_wallet_balance(total - balance)} more needed", callback_data="page:noop")])
-    if total >= Decimal("0.10"):
-        choices.append([icon_button(f"Pay with USDT · ${total:.2f}", "buy", callback_data=f"checkout:usdt:{product.id}:{qty}", style="primary", emoji_id=menu_icon_id(ui, "buy"), fallback_emoji=menu_icon_emoji(ui, "buy"))])
-    else:
-        choices.append([InlineKeyboardButton(text="USDT invoices start at $0.10", callback_data="page:noop")])
+        shortfall = total - balance
+        choices.append([InlineKeyboardButton(
+            text=f"Wallet ${format_wallet_balance(balance)} · ${format_wallet_balance(shortfall)} short",
+            callback_data=f"wallet:short:{format_wallet_balance(shortfall)}",
+        )])
+        choices.append([icon_button("Deposit funds", "wallet", callback_data="wallet:funds", style="primary",
+                                    emoji_id=menu_icon_id(ui, "wallet"),
+                                    fallback_emoji=menu_icon_emoji(ui, "wallet"))])
     choices.append([icon_button("‹ Back to product", "back", callback_data=f"product:{product.id}:a"), icon_button("⌂ Home", "home", callback_data="home")])
-    await query.message.edit_text(f"<b>Checkout</b>\n\n{escape(product.name)} × {qty}\nTotal: <b>${total:.2f}</b>\nWallet balance: ${format_wallet_balance(balance)}\n\nChoose how you want to pay:",
+    await _edit_if_changed(query.message, f"<b>Checkout</b>\n\n{escape(product.name)} × {qty}\nTotal: <b>${total:.2f}</b>\nWallet balance: ${format_wallet_balance(balance)}\n\n{'Pay with your wallet:' if balance >= total else 'Add funds to your wallet to complete this purchase:'}",
                                   reply_markup=InlineKeyboardMarkup(inline_keyboard=choices), parse_mode="HTML")
     await query.answer()
 
@@ -861,9 +875,14 @@ async def _finish_purchase(query: CallbackQuery, product_id: str, quantity: int)
         receipt = delivered_order_message(code=code, product_name=name, quantity=quantity, amount=total,
                                           created_at=created_at, delivered_content="\n".join(delivered),
                                           instructions=instructions)
-        await query.message.answer(receipt, parse_mode="HTML")
+        await _edit_if_changed(query.message, receipt, parse_mode="HTML",
+                               reply_markup=InlineKeyboardMarkup(inline_keyboard=[]))
     elif status == "PAID_AWAITING_ADMIN":
-        await query.message.answer(f"✅ Payment complete · {code}\n\n📦 {name} × {quantity}\nAmount: ${total:.2f}\n\nAn admin will deliver this product shortly.")
+        await _edit_if_changed(
+            query.message,
+            f"✅ Payment complete · {code}\n\n📦 {name} × {quantity}\nAmount: ${total:.2f}\n\nAn admin will deliver this product shortly.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+        )
         for admin_id in admin_ids:
             try:
                 await query.bot.send_message(admin_id, f"🚚 Pending delivery\n{code}\nCustomer: {customer_id}\nProduct: {name} × {quantity}\nAmount: ${total:.2f}\nUse /deliver {code} <delivery content> after verifying fulfillment.")
@@ -880,38 +899,10 @@ async def checkout_wallet(query: CallbackQuery) -> None:
 
 @dp.callback_query(F.data.startswith("checkout:usdt:"))
 async def checkout_usdt(query: CallbackQuery) -> None:
-    if not query.from_user:
-        return
-    _, _, product_id, raw_quantity = query.data.split(":")
-    try:
-        product_uuid, quantity = UUID(product_id), int(raw_quantity)
-        async with SessionLocal() as session, session.begin():
-            user = await session.scalar(select(User).where(User.telegram_id == query.from_user.id))
-            product = await session.get(Product, product_uuid)
-            if not user or not product or not product.is_active:
-                raise ValueError("Product or customer not found.")
-            if quantity < 1 or quantity > 100:
-                raise ValueError("Invalid product quantity.")
-            if not await session.scalar(select(Wallet.id).where(Wallet.user_id == user.id)):
-                session.add(Wallet(user_id=user.id))
-                await session.flush()
-            if product.delivery_mode.value == "AUTO":
-                available = await session.scalar(select(func.count()).select_from(InventoryItem).where(
-                    InventoryItem.product_id == product.id, InventoryItem.status == InventoryStatus.AVAILABLE)) or 0
-                if available < quantity:
-                    raise ValueError("There is not enough stock for this purchase.")
-            amount = max(Decimal("0.10"), product.price * quantity)
-            invoice = await create_bep20_invoice(session, user.id, amount)
-            invoice.checkout_product_id = product.id
-            invoice.checkout_quantity = quantity
-            invoice_id = invoice.id
-            invoice_amount, receiver, code, expires = invoice.expected_amount, invoice.receiver, invoice.public_code, invoice.expires_at
-    except (ValueError, InvalidOperation, RuntimeError) as exc:
-        await query.answer(str(exc), show_alert=True)
-        return
-    await _send_deposit_invoice(query.message, invoice_id, invoice_amount, receiver, code, expires, amount,
-                                product_payment=True)
-    await query.answer("Product payment invoice created")
+    # Older checkout messages may still contain this callback. Purchases must be
+    # funded through the user's wallet deposit flow so chain gas fees cannot make
+    # a product payment short or mismatched.
+    await query.answer("Top up your wallet from Deposit, then check out with Wallet.", show_alert=True)
 
 
 @dp.message(Command("admin"))
@@ -941,6 +932,8 @@ async def admin_pending(message: Message) -> None:
         lines.append("\n/credit @username amount [reason] · Admin-only wallet credit")
     if can_manage_products:
         lines.append("\n/products · List and manage products\n/product_add · Create a product")
+        lines.append("/set_product_format · Set product announcement layout")
+        lines.append("/set_restock_format · Set restock announcement layout")
     if not can_deliver and not can_credit and not can_manage_products:
         lines.append("Your role has no Telegram admin actions assigned. Use the web panel for your permitted tasks.")
     await message.answer("\n".join(lines), parse_mode="HTML")
@@ -975,6 +968,79 @@ async def cancel_admin_flow(message: Message, state: FSMContext) -> None:
         await message.answer("Admin action cancelled.")
     else:
         await message.answer("There is no active action to cancel.")
+
+
+async def _begin_product_notice_template(message: Message, state: FSMContext, kind: str) -> None:
+    if not message.from_user or not await _product_admin(message.from_user.id):
+        await message.answer("Access denied.")
+        return
+    await state.clear()
+    await state.update_data(template_kind=kind)
+    await state.set_state(ProductNoticeTemplate.waiting)
+    await message.answer(
+        "Send the announcement message in the layout you want to save. "
+        "Placeholders: {product_name}, {added}, {stock}, {warranty}, {price}.\n"
+        "Text formatting and emojis are kept. Send /cancel to stop."
+    )
+
+
+@dp.message(Command("set_product_format"))
+async def set_product_format_start(message: Message, state: FSMContext) -> None:
+    await _begin_product_notice_template(message, state, "product")
+
+
+@dp.message(Command("set_restock_format"))
+async def set_restock_format_start(message: Message, state: FSMContext) -> None:
+    await _begin_product_notice_template(message, state, "restock")
+
+
+@dp.message(ProductNoticeTemplate.waiting)
+async def save_product_notice_template(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not await _product_admin(message.from_user.id):
+        await state.clear()
+        await message.answer("Access denied.")
+        return
+    template = message.html_text
+    if not template or not template.strip():
+        await message.answer("Please send a text message with the layout. Send /cancel to stop.")
+        return
+    if len(template) > 3500:
+        await message.answer("That layout is too long. Keep it under 3,500 characters and send it again.")
+        return
+    # Preserve a custom emoji's visible fallback character without embedding an
+    # animated/custom emoji entity in every automated announcement.
+    template = re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", template, flags=re.DOTALL)
+    data = await state.get_data()
+    kind = data.get("template_kind")
+    required = {"product_name", "stock", "warranty", "price"}
+    if kind == "restock":
+        required.add("added")
+    present = {name for name in ("product_name", "added", "stock", "warranty", "price")
+               if "{" + name + "}" in template}
+    missing = sorted(required - present)
+    if missing:
+        await message.answer("Add the required placeholders: " + ", ".join("{" + name + "}" for name in missing))
+        return
+    admin_id = await _product_admin(message.from_user.id)
+    async with SessionLocal() as session, session.begin():
+        setting = await session.scalar(select(Setting).where(Setting.key == TEMPLATE_KEY).with_for_update())
+        try:
+            templates = json.loads(setting.value) if setting else {}
+        except (TypeError, json.JSONDecodeError):
+            templates = {}
+        if not isinstance(templates, dict):
+            templates = {}
+        templates[kind] = template
+        encoded = json.dumps(templates, ensure_ascii=False)
+        if setting:
+            setting.value = encoded
+        else:
+            session.add(Setting(key=TEMPLATE_KEY, value=encoded))
+        session.add(AuditLog(admin_id=admin_id, action="bot.product_notice_template.update",
+                             entity_type="setting", entity_id=TEMPLATE_KEY, details={"kind": kind}))
+    await state.clear()
+    label = "restock" if kind == "restock" else "product"
+    await message.answer(f"✅ Saved the {label} announcement layout. Future posts will use it.")
 
 
 def _admin_product_keyboard(products: list[Product]) -> InlineKeyboardMarkup:
@@ -1136,8 +1202,9 @@ async def product_add_stock(message: Message, state: FSMContext) -> None:
                 added += 1
             session.add(AuditLog(admin_id=admin_id, action="product.create.telegram", entity_type="product",
                                  entity_id=str(product.id), details={"name": product.name, "stock_added": added}))
+            templates = await load_product_notice_templates(session)
             await _queue_bot_product_notice(session, admin_id, product,
-                f"🆕 New product: {product.name}\n🛡 Warranty: {format_warranty(product.warranty_days)}\n💵 Price: ${product.price:.2f}\n📦 Stock: {added}", "details")
+                product_added_notice(product, added, templates["product"]), "details")
             product_name, product_id = product.name, product.id
     except (RuntimeError, ValueError) as exc:
         await message.answer(f"Could not create product: {escape(str(exc))}")
@@ -1390,8 +1457,9 @@ async def product_admin_stock_add_finish(message: Message, state: FSMContext) ->
         session.add(AuditLog(admin_id=admin_id, action="inventory.import.telegram", entity_type="product",
                              entity_id=str(product.id), details={"added": added, "submitted": len(items)}))
         if added and product.is_active:
+            templates = await load_product_notice_templates(session)
             await _queue_bot_product_notice(session, admin_id, product,
-                f"{product.name} warranty {format_warranty(product.warranty_days)}\n\n🟢 Added: {added}\n📦 Current stock: {available}\n💵 Price: ${product.price:.2f}", "buy")
+                stock_added_notice(product, added, available, templates["restock"]), "buy")
     await state.clear()
     await message.answer(f"✅ Added {added} item(s); skipped {len(items)-added} duplicate(s). Available stock: {available}.")
 
@@ -1578,7 +1646,7 @@ async def home_callback(query: CallbackQuery) -> None:
     name = query.from_user.first_name if query.from_user else "there"
     async with SessionLocal() as session:
         ui = await load_bot_ui(session)
-    await query.message.edit_text(welcome_text(name, ui), reply_markup=inline_menu(ui), parse_mode="HTML")
+    await _edit_if_changed(query.message, welcome_text(name, ui), reply_markup=inline_menu(ui), parse_mode="HTML")
     await query.answer()
 
 

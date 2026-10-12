@@ -59,7 +59,10 @@ async def deliver_pending(bot: Bot) -> None:
                 callback = f"product:{product.id}:a" if product_action == "details" else f"buy:{product.id}:1"
                 label = "View product" if product_action == "details" else "🛒 Buy now"
                 markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=callback)]])
-            await bot.send_message(telegram_id, message, reply_markup=markup)
+            await bot.send_message(
+                telegram_id, message, reply_markup=markup,
+                parse_mode="HTML" if product else None,
+            )
             result = "SENT"
         except Exception as exc:
             log.warning("Broadcast delivery failed (%s)", type(exc).__name__)

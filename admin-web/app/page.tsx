@@ -579,8 +579,8 @@ export default function Home() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail ?? result.error ?? "Could not save product.");
-      setProductFormOpen(false);
       await loadDashboard();
+      setProductFormOpen(false);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not save product.");
     } finally {

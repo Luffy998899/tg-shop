@@ -16,7 +16,7 @@ from app.core.db import get_session
 from app.core.config import get_settings
 from app.models.entities import Admin, AdminRole, AuditLog, BlockchainTransaction, Broadcast, BroadcastDelivery, Category, Coupon, CustomerTier, DeliveryMode, DepositAddress, DepositInvoice, DepositSweep, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, ProductBulkPrice, ReplacementRequest, Setting, User, Wallet, WalletTransaction
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
-from app.services.catalog import format_warranty
+from app.services.catalog import load_product_notice_templates, product_added_notice, stock_added_notice
 from app.services.payments.alchemy import is_bsc_address_activity, verify_webhook_signature
 from app.services.orders import deliver_manual_order
 from app.services.wallet import InsufficientBalance, post_wallet_transaction
@@ -1327,10 +1327,10 @@ async def create_admin_product(payload: ProductWrite, session: AsyncSession = De
     if payload.bulk_prices:
         session.add_all([ProductBulkPrice(product_id=product.id, **tier.model_dump()) for tier in payload.bulk_prices])
     session.add(AuditLog(admin_id=admin.id, action="product.create", entity_type="product", entity_id=str(product.id), details={"name": product.name}))
+    templates = await load_product_notice_templates(session)
     await _queue_product_notice(
         session, admin, product,
-        f"🆕 New product: {product.name}\n🛡 Warranty: {format_warranty(product.warranty_days)}\n"
-        f"💵 Price: ${product.price:.2f}\n📦 Stock: 0",
+        product_added_notice(product, 0, templates["product"]),
         "details",
     )
     await session.commit()
@@ -1390,10 +1390,10 @@ async def add_admin_product_stock(product_id: UUID, payload: StockImport, sessio
     available = await session.scalar(select(func.count()).select_from(InventoryItem).where(
         InventoryItem.product_id == product.id, InventoryItem.status == InventoryStatus.AVAILABLE)) or 0
     if added and product.is_active:
+        templates = await load_product_notice_templates(session)
         await _queue_product_notice(
             session, admin, product,
-            f"{product.name} warranty {format_warranty(product.warranty_days)}\n\n"
-            f"🟢 Added: {added}\n📦 Current stock: {available}\n💵 Price: ${product.price:.2f}",
+            stock_added_notice(product, added, available, templates["restock"]),
             "buy",
         )
     await session.commit()

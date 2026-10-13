@@ -162,8 +162,17 @@ async function proxyAdminRequest(request: NextRequest) {
   }
   if (!path) return NextResponse.json({ error: "Unknown admin resource." }, { status: 400 });
 
-  const base = process.env.API_INTERNAL_URL ?? "http://api:8000";
   try {
+    // Railway hostnames are often entered without a scheme. Public Railway
+    // domains require HTTPS; private service hostnames use HTTP internally.
+    const configuredBase = process.env.API_INTERNAL_URL?.trim();
+    const base = configuredBase || "http://127.0.0.1:8000";
+    const defaultScheme = /\.up\.railway\.app(?::\d+)?(?:\/|$)/i.test(base) ? "https" : "http";
+    const normalizedBase = /^[a-z][a-z\d+.-]*:\/\//i.test(base) ? base : `${defaultScheme}://${base}`;
+    const apiBase = new URL(normalizedBase);
+    if (apiBase.protocol !== "http:" && apiBase.protocol !== "https:") {
+      throw new Error("API_INTERNAL_URL must use http:// or https://");
+    }
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
     let body: string | undefined;
     if (["POST", "PATCH", "PUT"].includes(request.method)) {
@@ -180,14 +189,29 @@ async function proxyAdminRequest(request: NextRequest) {
           !(request.method === "DELETE" && ["catalog", "categories", "stock"].includes(resource ?? "")))) {
       return NextResponse.json({ error: "Unsupported admin operation." }, { status: 405 });
     }
-    const upstream = await fetch(new URL(path, base), {
+    const upstream = await fetch(new URL(path, apiBase), {
       method: request.method,
       headers,
       body,
       cache: "no-store",
     });
-    const data = await upstream.json();
-    return NextResponse.json(data, { status: upstream.status });
+    const responseBody = await upstream.text();
+    if (!responseBody) return new NextResponse(null, { status: upstream.status });
+    try {
+      return NextResponse.json(JSON.parse(responseBody), { status: upstream.status });
+    } catch {
+      // FastAPI/proxies can return plain text or HTML for unhandled errors. Keep
+      // the upstream status visible instead of replacing it with a JSON parse error.
+      console.error("[admin-api] upstream returned non-JSON response", {
+        resource: resource ?? "unknown",
+        method: request.method,
+        status: upstream.status,
+        contentType: upstream.headers.get("content-type") ?? "unknown",
+      });
+      return NextResponse.json({
+        error: `The API returned a non-JSON response (HTTP ${upstream.status}). Check the API service logs.`,
+      }, { status: upstream.status >= 400 ? upstream.status : 502 });
+    }
   } catch (error) {
     // Keep auth headers and response bodies out of logs; the error message identifies
     // connection failures and non-JSON upstream responses without exposing credentials.

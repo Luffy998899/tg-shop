@@ -4,6 +4,7 @@ import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import rlp
 from sqlalchemy import func, select, text
 from web3 import Account, HTTPProvider, Web3
 from web3.middleware import ExtraDataToPOAMiddleware
@@ -67,6 +68,14 @@ def _token_contract(client: Web3, settings):
 
 def _raw_hex(signed) -> str:
     return Web3.to_hex(signed.raw_transaction)
+
+
+def _raw_transaction_nonce(raw_hex: str) -> int:
+    """Read the nonce from the legacy transactions signed by this sweeper."""
+    fields = rlp.decode(bytes.fromhex(raw_hex.removeprefix("0x")))
+    if not isinstance(fields, list) or len(fields) != 9:
+        raise ValueError("Unexpected signed sweep transaction format")
+    return int.from_bytes(fields[0], "big")
 
 
 def _broadcast(client: Web3, raw_hex: str) -> None:
@@ -213,6 +222,21 @@ async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: lis
             raise RuntimeError("sweep funding transaction is missing its durable signed payload")
         receipt = _receipt_from_clients(receipt_clients, funding_hash)
         if receipt is None:
+            funding_nonce = _raw_transaction_nonce(funding_raw)
+            if _nonce_was_consumed(receipt_clients, payer.address, funding_nonce):
+                # A confirmed higher nonce means this signed tx can never be
+                # included. Requeue so the next pass checks the target's actual
+                # BNB balance and only funds it again if gas is still needed.
+                async with SessionLocal() as session, session.begin():
+                    sweep = await session.get(DepositSweep, sweep_id, with_for_update=True)
+                    if sweep and sweep.status == "FUNDING":
+                        sweep.status = "QUEUED"
+                        sweep.funding_tx_hash = None
+                        sweep.funding_raw_transaction = None
+                        sweep.error = "Funding nonce was consumed; checking wallet balance and retrying"
+                log.warning("Funding transaction %s used a consumed nonce; requeued sweep %s for balance reconciliation",
+                            funding_hash, sweep_id)
+                return
             _broadcast(client, funding_raw)
             return
         if int(receipt.status) != 1:
@@ -419,6 +443,17 @@ def _receipt_from_clients(clients: list[Web3], tx_hash: str):
         if receipt is not None:
             return receipt
     return None
+
+
+def _nonce_was_consumed(clients: list[Web3], address: str, tx_nonce: int) -> bool:
+    """Check confirmed account nonces across healthy RPCs, ignoring provider errors."""
+    observed: list[int] = []
+    for client in clients:
+        try:
+            observed.append(int(client.eth.get_transaction_count(address, "latest")))
+        except Exception as exc:
+            log.warning("Could not reconcile BSC nonce on an RPC (%s)", type(exc).__name__)
+    return bool(observed) and max(observed) > tx_nonce
 
 
 def _confirmations(client: Web3, receipt) -> int:

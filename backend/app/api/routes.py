@@ -594,6 +594,7 @@ async def admin_queue_all_deposit_sweeps(session: AsyncSession = Depends(get_ses
         admin = await _admin_identity(session)
         session.add(AuditLog(admin_id=admin.id, action="deposit.sweep.request_all",
                              entity_type="deposit_sweep_batch",
+                             entity_id="all",
                              details={"queued": queued, "threshold_bypassed": True}))
     await session.commit()
     return {"queued": queued, "already_active": already_active,

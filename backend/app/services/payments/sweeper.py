@@ -97,6 +97,25 @@ def _sign_raw_transaction(client: Web3, account, transaction: dict) -> tuple[str
     return raw_hex, tx_hash
 
 
+class _PendingNonceAllocator:
+    """Reserve unique payer nonces when an RPC lags after a broadcast."""
+
+    def __init__(self, client: Web3, address: str) -> None:
+        self.client = client
+        self.address = address
+        self.next_nonce: int | None = None
+
+    def reserve(self) -> int:
+        rpc_pending = int(self.client.eth.get_transaction_count(self.address, "pending"))
+        if self.next_nonce is None:
+            self.next_nonce = rpc_pending
+        else:
+            self.next_nonce = max(self.next_nonce, rpc_pending)
+        nonce = self.next_nonce
+        self.next_nonce += 1
+        return nonce
+
+
 async def _queue_threshold_sweeps(client: Web3, settings) -> None:
     contract = _token_contract(client, settings)
     payer = _accounts(settings)
@@ -153,9 +172,12 @@ async def process_bsc_sweeps() -> None:
                     DepositSweep.status.in_(ACTIVE_SWEEP_STATES)
                 ).order_by(DepositSweep.created_at).limit(25))).all()
                 job_ids = [job.id for job in jobs]
+            payer = _accounts(settings)
+            nonce_allocator = _PendingNonceAllocator(client, payer.address)
             for job_id in job_ids:
                 try:
-                    await _progress_sweep(client, job_id, settings, receipt_clients=clients)
+                    await _progress_sweep(client, job_id, settings, receipt_clients=clients,
+                                          nonce_allocator=nonce_allocator)
                 except Exception as exc:
                     log.exception("Deposit sweep %s deferred after %s", job_id, type(exc).__name__)
         finally:
@@ -163,7 +185,8 @@ async def process_bsc_sweeps() -> None:
             await lock_session.commit()
 
 
-async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: list[Web3] | None = None) -> None:
+async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: list[Web3] | None = None,
+                          nonce_allocator: _PendingNonceAllocator | None = None) -> None:
     async with SessionLocal() as session:
         sweep = await session.get(DepositSweep, sweep_id)
         address = await session.get(DepositAddress, sweep.deposit_address_id) if sweep else None
@@ -299,7 +322,7 @@ async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: lis
         if payer_balance < topup + funding_fee + reserve:
             await _set_sweep_state(sweep_id, "NEEDS_GAS", "Mnemonic wallet BNB balance is below the configured gas reserve", amount)
             return
-        nonce = int(client.eth.get_transaction_count(payer.address, "pending"))
+        nonce = (nonce_allocator or _PendingNonceAllocator(client, payer.address)).reserve()
         raw, tx_hash = _sign_raw_transaction(client, payer, {
             "to": source.address, "value": topup, "nonce": nonce,
             "gas": 21_000, "gasPrice": gas_price,

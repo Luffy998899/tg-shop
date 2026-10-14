@@ -52,8 +52,12 @@ def _accounts(settings):
     return payer
 
 
-def _treasury_address(settings, payer) -> str:
-    target = settings.bsc_treasury_address.strip() or payer.address
+def _treasury_address(settings, payer=None) -> str:
+    target = settings.bsc_treasury_address.strip()
+    if not target:
+        if payer is None:
+            raise RuntimeError("BSC_TREASURY_ADDRESS must be configured when no signer is available")
+        target = payer.address
     try:
         return Web3.to_checksum_address(target)
     except ValueError as exc:
@@ -205,7 +209,7 @@ async def queue_bnb_recovery(session, tx_hash: str):
     if not address:
         raise ValueError("Transaction recipient is not a registered customer deposit address")
 
-    treasury = _treasury_address(settings, _accounts(settings))
+    treasury = _treasury_address(settings)
     if destination.lower() == treasury.lower():
         raise ValueError("Transaction recipient is already the configured treasury wallet")
     active = await session.scalar(select(DepositSweep.id).where(

@@ -472,5 +472,18 @@ button { cursor:pointer; }
 .sweep-control { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 16px; border-top:1px solid #293137; color:#94a8b5; font-size:12px; }
 .deposits-heading-actions { display:flex; align-items:center; gap:12px; }
 .sweep-batch-notice { margin:0; padding:10px 18px; border-top:1px solid var(--line); color:#bac8c0; font-size:12px; }
+.bnb-recovery-panel { display:grid; gap:12px; padding:16px 20px; border-top:1px solid var(--line); background:#101619; }
+.bnb-recovery-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; }
+.bnb-recovery-heading>div,.bnb-recovery-row>div { display:grid; gap:5px; min-width:0; }
+.bnb-recovery-heading strong,.bnb-recovery-row strong { color:var(--text); font-size:13px; }
+.bnb-recovery-heading small,.bnb-recovery-row small,.bnb-recovery-empty { color:var(--muted); font-size:11px; line-height:1.5; overflow-wrap:anywhere; }
+.bnb-recovery-form { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px; }
+.bnb-recovery-form input { min-width:0; padding:11px 13px; border:1px solid #344047; border-radius:9px; outline:none; background:#111719; color:var(--text); font:12px ui-monospace,SFMono-Regular,Consolas,monospace; }
+.bnb-recovery-form input:focus { border-color:#9295ff; }
+.bnb-recovery-list { display:grid; }
+.bnb-recovery-row { display:flex; align-items:center; justify-content:space-between; gap:18px; padding:12px 0; border-top:1px solid #252d31; }
+.bnb-recovery-row a { color:#9cb5c5; font-size:11px; overflow-wrap:anywhere; }
+.bnb-recovery-row>div:last-child { justify-items:end; }
 @media(max-width:600px) { .sweep-control { align-items:flex-start; flex-direction:column; } }
 @media(max-width:600px) { .deposits-heading-actions { align-items:flex-start; flex-direction:column; } }
+@media(max-width:600px) { .bnb-recovery-form { grid-template-columns:1fr; } .bnb-recovery-heading,.bnb-recovery-row { align-items:flex-start; flex-direction:column; } .bnb-recovery-row>div:last-child { justify-items:start; } }

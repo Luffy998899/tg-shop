@@ -42,6 +42,7 @@ async function proxyAdminRequest(request: NextRequest) {
     settings: "/api/v1/admin/settings",
     health: "/api/v1/admin/health",
     search: "/api/v1/admin/search",
+    "deposit-bnb-recoveries": "/api/v1/admin/deposit-bnb-recoveries",
   };
   let path = resource ? paths[resource] : undefined;
   if (resource === "deposit-sweep-all" && request.method === "POST") {
@@ -183,7 +184,7 @@ async function proxyAdminRequest(request: NextRequest) {
         (request.method !== "GET" && resource !== "catalog" && resource !== "bot-ui" &&
           !(request.method === "POST" && (resource === "stock" || resource === "categories" || resource === "broadcasts" ||
             resource === "coupons" || resource === "tiers" || resource === "roles" || resource === "admins" ||
-            (resource === "orders" && request.nextUrl.searchParams.get("action") === "deliver") || resource === "customers" || resource === "deposit-sweep-all")) &&
+            (resource === "orders" && request.nextUrl.searchParams.get("action") === "deliver") || resource === "customers" || resource === "deposit-sweep-all" || resource === "deposit-bnb-recoveries")) &&
           !(request.method === "PATCH" && ["orders", "coupons", "replacements", "admins", "categories", "stock"].includes(resource ?? "")) &&
           !(request.method === "PUT" && ["tiers", "roles"].includes(resource ?? "")) &&
           !(request.method === "DELETE" && ["catalog", "categories", "stock"].includes(resource ?? "")))) {

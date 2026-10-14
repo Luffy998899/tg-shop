@@ -19,6 +19,7 @@ from app.services.inventory import add_inventory_item, decrypt_inventory, encryp
 from app.services.catalog import load_product_notice_templates, product_added_notice, stock_added_notice
 from app.services.payments.alchemy import is_bsc_address_activity, verify_webhook_signature
 from app.services.orders import deliver_manual_order
+from app.services.payments.sweeper import queue_bnb_recovery
 from app.services.wallet import InsufficientBalance, post_wallet_transaction
 from app.core.bot_ui import default_bot_ui, load_bot_ui
 
@@ -55,6 +56,18 @@ class BulkPriceWrite(BaseModel):
 
 class ProductStatusWrite(BaseModel):
     is_active: bool
+
+
+class BnbRecoveryWrite(BaseModel):
+    tx_hash: str = Field(min_length=66, max_length=66)
+
+    @field_validator("tx_hash")
+    @classmethod
+    def validate_tx_hash(cls, value: str) -> str:
+        value = value.strip().lower()
+        if len(value) != 66 or not value.startswith("0x") or any(char not in "0123456789abcdef" for char in value[2:]):
+            raise ValueError("Enter a valid BNB Smart Chain transaction hash")
+        return value
 
 
 class ProductWrite(BaseModel):
@@ -497,7 +510,7 @@ async def admin_payments(
     latest_sweep = {}
     for sweep in sweep_rows:
         latest_sweep.setdefault(sweep.deposit_address_id, {
-            "status": sweep.status, "amount": str(sweep.amount),
+            "asset": sweep.asset, "status": sweep.status, "amount": str(sweep.amount),
             "funding_tx_hash": sweep.funding_tx_hash, "transfer_tx_hash": sweep.transfer_tx_hash,
             "gas_return_tx_hash": sweep.gas_return_tx_hash,
             "gas_returned_amount": str(sweep.gas_returned_amount),
@@ -568,7 +581,7 @@ async def admin_queue_all_deposit_sweeps(session: AsyncSession = Depends(get_ses
     ).group_by(BlockchainTransaction.deposit_address_id))).all())
     latest_sweeps = {}
     for item in (await session.scalars(select(DepositSweep).where(
-        DepositSweep.deposit_address_id.in_(address_ids)
+        DepositSweep.deposit_address_id.in_(address_ids), DepositSweep.asset == "USDT"
     ).order_by(DepositSweep.created_at.desc()))).all():
         latest_sweeps.setdefault(item.deposit_address_id, item)
 
@@ -600,6 +613,47 @@ async def admin_queue_all_deposit_sweeps(session: AsyncSession = Depends(get_ses
     return {"queued": queued, "already_active": already_active,
             "awaiting_credit": awaiting_credit, "already_swept": already_swept,
             "eligible_wallets": len(addresses)}
+
+
+@router.post("/admin/deposit-bnb-recoveries", dependencies=[Depends(require_admin_token)])
+async def admin_queue_bnb_recovery(payload: BnbRecoveryWrite, session: AsyncSession = Depends(get_session)):
+    """Queue a confirmed native BNB transfer from a registered customer deposit address."""
+    try:
+        sweep, address, existing, detected_amount = await queue_bnb_recovery(session, payload.tx_hash)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if address is None:
+        raise HTTPException(status_code=409, detail="Recovery job has no registered deposit address")
+    if not existing:
+        admin = await _admin_identity(session)
+        session.add(AuditLog(admin_id=admin.id, action="deposit.sweep.bnb_recovery",
+                             entity_type="deposit_sweep", entity_id=str(sweep.id),
+                             details={"source_tx_hash": payload.tx_hash, "address": address.address,
+                                      "detected_amount_bnb": str(detected_amount)}))
+        await session.commit()
+    return {"id": str(sweep.id), "status": sweep.status, "already_queued": existing,
+            "source_tx_hash": sweep.source_tx_hash, "receiver": address.address,
+            "detected_amount_bnb": str(detected_amount)}
+
+
+@router.get("/admin/deposit-bnb-recoveries", dependencies=[Depends(require_admin_token)])
+async def admin_list_bnb_recoveries(session: AsyncSession = Depends(get_session)):
+    rows = (await session.execute(
+        select(DepositSweep, DepositAddress, User)
+        .join(DepositAddress, DepositAddress.id == DepositSweep.deposit_address_id)
+        .outerjoin(User, User.id == DepositAddress.user_id)
+        .where(DepositSweep.asset == "BNB", DepositSweep.source_tx_hash.is_not(None))
+        .order_by(DepositSweep.created_at.desc()).limit(20)
+    )).all()
+    return {"items": [{
+        "id": str(sweep.id), "status": sweep.status, "amount_bnb": str(sweep.amount),
+        "address": address.address, "source_tx_hash": sweep.source_tx_hash,
+        "transfer_tx_hash": sweep.transfer_tx_hash, "error": sweep.error,
+        "created_at": sweep.created_at.isoformat(),
+        "customer": (user.username or user.first_name) if user else "Unknown customer",
+    } for sweep, address, user in rows]}
 
 
 @router.get("/admin/payments/{invoice_id}", dependencies=[Depends(require_admin_token)])

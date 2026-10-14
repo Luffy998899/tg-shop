@@ -159,6 +159,76 @@ async def _queue_threshold_sweeps(client: Web3, settings) -> None:
                 session.add(DepositSweep(deposit_address_id=address.id, status="QUEUED", force=False))
 
 
+async def queue_bnb_recovery(session, tx_hash: str):
+    """Queue a confirmed native BNB transfer from a registered customer address."""
+    settings = get_settings()
+    if not settings.bsc_sweep_enabled:
+        raise RuntimeError("Deposit sweeps are disabled")
+    if not settings.bsc_deposit_mnemonic:
+        raise RuntimeError("BSC deposit wallet is not configured")
+
+    existing = await session.scalar(select(DepositSweep).where(DepositSweep.source_tx_hash == tx_hash))
+    if existing:
+        address = await session.get(DepositAddress, existing.deposit_address_id)
+        return existing, address, True, existing.amount
+
+    clients = _clients()
+    if not clients:
+        raise RuntimeError("No BNB Smart Chain RPC endpoint is available")
+    transfer = receipt = None
+    active_client = None
+    for candidate in clients:
+        try:
+            transfer = candidate.eth.get_transaction(tx_hash)
+            receipt = candidate.eth.get_transaction_receipt(tx_hash)
+            active_client = candidate
+            break
+        except Exception:
+            continue
+    if transfer is None or receipt is None:
+        raise ValueError("Transaction was not found or is not confirmed on BNB Smart Chain")
+    if int(receipt.status) != 1:
+        raise ValueError("The transaction failed on-chain")
+    confirmations = _confirmations(active_client, receipt)
+    if confirmations < settings.bsc_confirmations:
+        raise ValueError(f"Transaction needs {settings.bsc_confirmations} confirmations before recovery")
+    destination = transfer.get("to")
+    input_data = transfer.get("input", b"")
+    input_data = bytes.fromhex(input_data.removeprefix("0x")) if isinstance(input_data, str) else bytes(input_data)
+    if not destination or int(transfer.get("value", 0)) <= 0 or input_data:
+        raise ValueError("Transaction is not a plain native BNB transfer")
+
+    address = await session.scalar(select(DepositAddress).where(
+        DepositAddress.address.ilike(destination), DepositAddress.network == "BEP20",
+        DepositAddress.derivation_index > 0, DepositAddress.user_id.is_not(None),
+    ).with_for_update())
+    if not address:
+        raise ValueError("Transaction recipient is not a registered customer deposit address")
+
+    treasury = _treasury_address(settings, _accounts(settings))
+    if destination.lower() == treasury.lower():
+        raise ValueError("Transaction recipient is already the configured treasury wallet")
+    active = await session.scalar(select(DepositSweep.id).where(
+        DepositSweep.deposit_address_id == address.id,
+        DepositSweep.status.in_(ACTIVE_SWEEP_STATES),
+    ).limit(1))
+    if active:
+        raise ValueError("A sweep is already active for this deposit address; retry after it finishes")
+    uncredited = await session.scalar(select(func.count()).select_from(BlockchainTransaction).where(
+        BlockchainTransaction.deposit_address_id == address.id,
+        BlockchainTransaction.credited_at.is_(None),
+    ))
+    if uncredited:
+        raise ValueError("This address has an uncredited USDT transfer; resolve it before sweeping")
+
+    amount = Decimal(int(transfer["value"])) / Decimal(10**18)
+    sweep = DepositSweep(deposit_address_id=address.id, asset="BNB", source_tx_hash=tx_hash,
+                         status="QUEUED", force=True, amount=amount)
+    session.add(sweep)
+    await session.flush()
+    return sweep, address, False, amount
+
+
 async def process_bsc_sweeps() -> None:
     """Queue and progress eligible sweeps; never sweeps below threshold automatically."""
     settings = get_settings()
@@ -202,6 +272,7 @@ async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: lis
         if not sweep or not address or sweep.status not in ACTIVE_SWEEP_STATES:
             return
         status = sweep.status
+        asset = sweep.asset
         force = sweep.force
         funding_hash = sweep.funding_tx_hash
         funding_raw = decrypt_inventory(sweep.funding_raw_transaction) if sweep.funding_raw_transaction else None
@@ -213,10 +284,15 @@ async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: lis
         address_index = address.derivation_index
         address_value = address.address
 
+    receipt_clients = receipt_clients or [client]
+    if asset == "BNB":
+        await _progress_bnb_recovery(client, sweep_id, status, address, address_index,
+                                     address_value, saved_amount, transfer_hash,
+                                     transfer_raw, settings, receipt_clients)
+        return
     contract = _token_contract(client, settings)
     payer = _accounts(settings)
     treasury = _treasury_address(settings, payer)
-    receipt_clients = receipt_clients or [client]
     if status == "FUNDING":
         if not funding_hash or not funding_raw:
             raise RuntimeError("sweep funding transaction is missing its durable signed payload")
@@ -369,6 +445,76 @@ async def _progress_sweep(client: Web3, sweep_id, settings, receipt_clients: lis
         sweep = await session.get(DepositSweep, sweep_id)
         if sweep and sweep.transfer_raw_transaction:
             _broadcast(client, decrypt_inventory(sweep.transfer_raw_transaction))
+
+
+async def _progress_bnb_recovery(client: Web3, sweep_id, status: str, address: DepositAddress,
+                                 address_index: int, address_value: str, saved_amount: Decimal,
+                                 transfer_hash: str | None, transfer_raw: str | None, settings,
+                                 receipt_clients: list[Web3]) -> None:
+    """Sweep only native BNB after an admin submits a confirmed source transaction hash."""
+    if status == "SWEEPING":
+        if not transfer_hash or not transfer_raw:
+            raise RuntimeError("BNB recovery is missing its durable signed transaction")
+        receipt = _receipt_from_clients(receipt_clients, transfer_hash)
+        if receipt is None:
+            _broadcast(client, transfer_raw)
+            return
+        if int(receipt.status) != 1:
+            await _set_sweep_state(sweep_id, "FAILED", "Native BNB transfer reverted")
+            return
+        if _confirmations(client, receipt) < settings.bsc_sweep_confirmations:
+            return
+        await _set_sweep_state(sweep_id, "CONFIRMED", None, saved_amount, datetime.now(UTC))
+        return
+
+    source = Account.from_mnemonic(settings.bsc_deposit_mnemonic,
+                                   account_path=f"m/44'/60'/0'/0/{address_index}")
+    if source.address.lower() != address_value.lower():
+        await _set_sweep_state(sweep_id, "FAILED", "Derived sender does not match the registered deposit address")
+        return
+    payer = _accounts(settings)
+    treasury = _treasury_address(settings, payer)
+    if source.address.lower() == treasury.lower():
+        await _set_sweep_state(sweep_id, "ALREADY_TREASURY", None, Decimal("0"), datetime.now(UTC))
+        return
+    pending_credit = await _has_uncredited_transfers(address.id)
+    if pending_credit:
+        await _set_sweep_state(sweep_id, "WAITING_CONFIRMATIONS", "Waiting for USDT transfers to be resolved")
+        return
+    if status == "WAITING_CONFIRMATIONS":
+        await _set_sweep_state(sweep_id, "QUEUED", None)
+
+    balance = int(client.eth.get_balance(source.address))
+    gas_price = int(client.eth.gas_price)
+    try:
+        estimated = int(client.eth.estimate_gas({
+            "from": source.address, "to": treasury, "value": 1,
+        }))
+        gas_limit = max(21_000, estimated * 120 // 100)
+    except Exception as exc:
+        await _set_sweep_state(sweep_id, "FAILED", f"Could not estimate native BNB transfer gas ({type(exc).__name__})")
+        return
+    fee_reserve = gas_limit * gas_price
+    value = balance - fee_reserve
+    if value <= 0:
+        await _set_sweep_state(sweep_id, "FAILED", "Deposit address has no BNB left after reserving its network fee", Decimal("0"))
+        return
+
+    nonce = int(client.eth.get_transaction_count(source.address, "pending"))
+    raw, tx_hash = _sign_raw_transaction(client, source, {
+        "to": treasury, "value": value, "nonce": nonce, "gas": gas_limit, "gasPrice": gas_price,
+    })
+    amount = Decimal(value) / Decimal(10**18)
+    async with SessionLocal() as session, session.begin():
+        sweep = await session.get(DepositSweep, sweep_id, with_for_update=True)
+        if not sweep or sweep.status not in ACTIVE_SWEEP_STATES or sweep.asset != "BNB":
+            return
+        sweep.status = "SWEEPING"
+        sweep.amount = amount
+        sweep.transfer_tx_hash = tx_hash
+        sweep.transfer_raw_transaction = encrypt_inventory(raw)
+        sweep.error = None
+    _broadcast(client, raw)
 
 
 async def _prepare_token_transfer(client, sweep_id, address_index, source_address, treasury,

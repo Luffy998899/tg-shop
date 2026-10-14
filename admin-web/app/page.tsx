@@ -44,11 +44,12 @@ type Payment = {
   transactions: Transaction[];
   kind?: "invoice" | "deposit";
   deposit_address_id?: string | null;
-  sweep?: { status: string; amount: string; transfer_tx_hash?: string | null; funding_tx_hash?: string | null; gas_return_tx_hash?: string | null; gas_returned_amount?: string; error?: string | null; force?: boolean } | null;
+  sweep?: { asset?: string; status: string; amount: string; transfer_tx_hash?: string | null; funding_tx_hash?: string | null; gas_return_tx_hash?: string | null; gas_returned_amount?: string; error?: string | null; force?: boolean } | null;
 };
 type PaymentDetail = Payment & { wallet_balance: string; timeline: { type: string; created_at: string; tx_hash?: string; confirmations?: number; balance_after?: string }[] };
 
 type PaymentPage = { items: Payment[]; total: number; limit: number; offset: number };
+type BnbRecoveryJob = { id: string; status: string; amount_bnb: string; address: string; source_tx_hash: string; transfer_tx_hash: string | null; error: string | null; created_at: string; customer: string };
 type Category = { id: string; name: string; emoji: string; is_active?: boolean };
 type Product = { id: string; category_id: string | null; name: string; emoji: string; emoji_id: string; restock_emoji: string; restock_emoji_id: string; description: string; delivery_instructions: string; price: string; currency: string; delivery_mode: string; warranty_days: number; is_active: boolean; inventory_count: number; bulk_prices?: { min_quantity: number; unit_price: string }[] };
 type ProductDraft = { category_id: string; name: string; emoji: string; emoji_id: string; restock_emoji: string; restock_emoji_id: string; description: string; delivery_instructions: string; price: string; delivery_mode: string; warranty_value: string; warranty_unit: "days" | "months" | "years"; warranty_original_days: number | null };
@@ -113,6 +114,10 @@ export default function Home() {
   const [paymentsTotal, setPaymentsTotal] = useState(0);
   const [sweepingAllDeposits, setSweepingAllDeposits] = useState(false);
   const [sweepBatchNotice, setSweepBatchNotice] = useState("");
+  const [bnbRecoveryHash, setBnbRecoveryHash] = useState("");
+  const [savingBnbRecovery, setSavingBnbRecovery] = useState(false);
+  const [bnbRecoveryNotice, setBnbRecoveryNotice] = useState("");
+  const [bnbRecoveryJobs, setBnbRecoveryJobs] = useState<BnbRecoveryJob[]>([]);
   const [paymentQuery, setPaymentQuery] = useState("");
   const [paymentSearch, setPaymentSearch] = useState("");
   const [paymentPage, setPaymentPage] = useState(0);
@@ -288,6 +293,32 @@ export default function Home() {
       if (refreshed.ok) { const page: PaymentPage = await refreshed.json(); setPayments(page.items); setPaymentsTotal(page.total); }
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not queue the deposit sweeps."); }
     finally { setSweepingAllDeposits(false); }
+  }
+
+  async function refreshBnbRecoveries() {
+    const response = await fetch("/api/admin?resource=deposit-bnb-recoveries", { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail ?? data.error ?? "Could not load BNB recovery sweeps.");
+    setBnbRecoveryJobs(data.items);
+  }
+
+  async function requestBnbRecovery(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const txHash = bnbRecoveryHash.trim();
+    if (!/^0x[a-fA-F0-9]{64}$/.test(txHash)) { setError("Enter a valid BNB Smart Chain transaction hash."); return; }
+    if (!window.confirm("Queue recovery of this confirmed native BNB payment? The worker will send the available BNB from its registered customer deposit address to the configured treasury wallet, minus network fees. This on-chain transfer cannot be undone.")) return;
+    setError(""); setBnbRecoveryNotice(""); setSavingBnbRecovery(true);
+    try {
+      const response = await fetch("/api/admin?resource=deposit-bnb-recoveries", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ tx_hash: txHash }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail ?? data.error ?? "Could not queue the BNB recovery.");
+      setBnbRecoveryHash("");
+      setBnbRecoveryNotice(data.already_queued ? `This transfer already has a recovery job (${data.status}).` : `Recovery queued for ${data.receiver}. The payment was ${data.detected_amount_bnb} BNB.`);
+      await refreshBnbRecoveries();
+    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not queue the BNB recovery."); }
+    finally { setSavingBnbRecovery(false); }
   }
 
   async function openCustomerDetail(customer: CustomerRecord) {
@@ -531,6 +562,7 @@ export default function Home() {
     setView(pathView);
     if (pathView === "Orders") void openOrders(false);
     else if (pathView === "Pending Delivery") void openOrders(true);
+    else if (pathView === "Deposits") void refreshBnbRecoveries().catch((caught) => setError(caught instanceof Error ? caught.message : "Could not load BNB recovery sweeps."));
     else if (pathView === "Customers" || pathView === "Wallet Transactions") void openFinancePage(pathView);
     else if (pathView === "Bot Studio") void openBotStudio();
   }, [pathname]);
@@ -896,13 +928,19 @@ export default function Home() {
 
       {view === "Deposits" && <section className="panel deposits-panel"><div className="panel-heading deposits-heading"><div><p className="eyebrow">ON-CHAIN LEDGER</p><h2>Deposit invoices</h2><p className="panel-subtitle">Every invoice paired with its observed transfer and confirmation count.</p></div><div className="deposits-heading-actions"><div className="ledger-count">{paymentsTotal} <span>records</span></div><button className="primary-button compact" onClick={() => void requestAllDepositSweeps()} disabled={sweepingAllDeposits}>{sweepingAllDeposits ? "Queueing sweeps…" : "Sweep all wallets"}</button></div></div>
         {sweepBatchNotice && <p className="sweep-batch-notice" role="status">{sweepBatchNotice}</p>}
+        <section className="bnb-recovery-panel" aria-label="Native BNB recovery">
+          <div className="bnb-recovery-heading"><div><strong>Recover mistakenly sent BNB</strong><small>Enter the confirmed native BNB transaction hash. The sweep sends available BNB from that customer deposit address to the configured treasury wallet, minus fees.</small></div><button className="refresh-button" type="button" onClick={() => void refreshBnbRecoveries().catch((caught) => setError(caught instanceof Error ? caught.message : "Could not refresh BNB recovery sweeps."))}>Refresh</button></div>
+          <form className="bnb-recovery-form" onSubmit={(event) => void requestBnbRecovery(event)}><input required maxLength={66} minLength={66} pattern="0x[a-fA-F0-9]{64}" value={bnbRecoveryHash} onChange={(event) => setBnbRecoveryHash(event.target.value.trim())} placeholder="0x… transaction hash" aria-label="BNB transfer transaction hash" /><button className="primary-button compact" type="submit" disabled={savingBnbRecovery}>{savingBnbRecovery ? "Queueing…" : "Recover BNB"}</button></form>
+          {bnbRecoveryNotice && <p className="sweep-batch-notice" role="status">{bnbRecoveryNotice}</p>}
+          <div className="bnb-recovery-list">{bnbRecoveryJobs.map((job) => <article className="bnb-recovery-row" key={job.id}><div><strong>{job.customer}</strong><small>{job.amount_bnb} BNB · {job.address}</small><a href={`https://bscscan.com/tx/${job.source_tx_hash}`} target="_blank" rel="noreferrer">Payment transaction</a></div><div><Status value={job.status} />{job.error && <small>{job.error}</small>}{job.transfer_tx_hash && <a href={`https://bscscan.com/tx/${job.transfer_tx_hash}`} target="_blank" rel="noreferrer">Recovery transaction</a>}</div></article>)}{!bnbRecoveryJobs.length && <small className="bnb-recovery-empty">No BNB recovery sweeps yet.</small>}</div>
+        </section>
         <div className="ledger-toolbar"><label className="search-field"><span>⌕</span><input value={paymentQuery} onChange={(event) => { setPaymentQuery(event.target.value); setPaymentPage(0); }} placeholder="Search invoice, customer, Telegram ID, or transaction hash" aria-label="Search deposit records" /></label><span className="results-label">{paymentsTotal ? `${paymentPage * 20 + 1}–${Math.min((paymentPage + 1) * 20, paymentsTotal)} of ${paymentsTotal}` : "0 records"}</span></div>
         <div className="payment-list">{payments.map((payment) => <article className="payment-card" key={payment.id}>
           <div className="payment-main-row"><div className="invoice-symbol">{payment.status === "CREDITED" ? "✓" : "₿"}</div><div className="invoice-identity"><div className="invoice-title"><button className="plain-link" onClick={() => void openPaymentDetail(payment)}><strong>{payment.code}</strong></button><Status value={payment.status} /></div><span>{payment.customer.name}{payment.customer.username ? ` · @${payment.customer.username}` : ` · Telegram ${payment.customer.telegram_id}`}</span></div>
             <div className="payment-amount"><strong>{money(payment.credit_amount)}</strong><span>{payment.kind === "deposit" ? "Received" : "Requested"} {payment.expected_amount} {payment.asset}</span></div><div className="payment-time"><span>CREATED</span><strong>{date(payment.created_at)}</strong></div>
           </div>
           <div className="payment-detail-row"><div className="detail-block"><span>NETWORK</span><strong>{payment.network} · {payment.asset}</strong></div><div className="detail-block"><span>RECEIVING WALLET</span><strong className="mono">{payment.receiver}</strong></div><div className="detail-block"><span>{payment.kind === "deposit" ? "RECEIVED" : "EXPIRES"}</span><strong>{date(payment.kind === "deposit" ? payment.created_at : payment.expires_at)}</strong></div><div className="detail-block"><span>TRANSFER</span><strong>{payment.transactions.length ? `${payment.transactions.length} observed` : "Not detected yet"}</strong></div></div>
-          {payment.kind === "deposit" && payment.deposit_address_id && <div className="sweep-control"><span>Automatic sweep at $10 · {payment.sweep ? `Latest wallet sweep: ${payment.sweep.status}${payment.sweep.error ? ` · ${payment.sweep.error}` : ""}${payment.sweep.gas_returned_amount && Number(payment.sweep.gas_returned_amount) > 0 ? ` · Returned ${payment.sweep.gas_returned_amount} BNB` : ""}` : "No sweep yet"}</span></div>}
+          {payment.kind === "deposit" && payment.deposit_address_id && <div className="sweep-control"><span>Automatic USDT sweep at $10 · {payment.sweep ? `Latest ${payment.sweep.asset ?? "USDT"} sweep: ${payment.sweep.status}${payment.sweep.error ? ` · ${payment.sweep.error}` : ""}${payment.sweep.gas_returned_amount && Number(payment.sweep.gas_returned_amount) > 0 ? ` · Returned ${payment.sweep.gas_returned_amount} BNB` : ""}` : "No sweep yet"}</span></div>}
           {payment.transactions.length > 0 ? <div className="transaction-list">{payment.transactions.map((transaction) => <div className="transaction-row" key={transaction.hash}><div><span className="tx-label">TRANSACTION HASH</span><a href={`https://bscscan.com/tx/${transaction.hash}`} target="_blank" rel="noreferrer" className="tx-hash">{transaction.hash}</a></div><div className="tx-confirmations"><strong>{transaction.confirmations}</strong><span>confirmations</span></div><div className="tx-amount"><strong>{transaction.amount} {payment.asset}</strong><span>Block {transaction.block_number}</span></div><button className="copy-button" onClick={() => void copy(transaction.hash, transaction.hash)}>{copied === transaction.hash ? "Copied" : "Copy hash"}</button></div>)}</div>
             : <div className="waiting-row"><span className="waiting-dot" /> Waiting for an exact transfer to be found on BNB Smart Chain.</div>}
         </article>)}{!payments.length && <div className="empty-state large">{paymentSearch ? "No deposit records match this search." : "No deposit invoices have been created yet."}</div>}</div>

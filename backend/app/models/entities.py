@@ -210,7 +210,9 @@ class DepositAddress(Base, IDMixin, TimestampMixin):
 class DepositSweep(Base, IDMixin, TimestampMixin):
     __tablename__ = "deposit_sweeps"
     deposit_address_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("deposit_addresses.id", ondelete="RESTRICT"), index=True)
+    asset: Mapped[str] = mapped_column(String(16), default="USDT", nullable=False)
     status: Mapped[str] = mapped_column(String(24), default="QUEUED", index=True)
+    source_tx_hash: Mapped[str | None] = mapped_column(String(128), unique=True)
     force: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(30, 18), default=Decimal("0"), nullable=False)
     funding_tx_hash: Mapped[str | None] = mapped_column(String(128))

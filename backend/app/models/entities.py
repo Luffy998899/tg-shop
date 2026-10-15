@@ -95,6 +95,8 @@ class Product(Base, IDMixin, TimestampMixin):
     restock_emoji: Mapped[str] = mapped_column(String(16), default="✅", nullable=False)
     restock_emoji_id: Mapped[str] = mapped_column(String(32), default="", nullable=False)
     description: Mapped[str] = mapped_column(Text, default="")
+    announcement_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    restock_message: Mapped[str] = mapped_column(Text, default="", nullable=False)
     delivery_instructions: Mapped[str] = mapped_column(Text, default="", nullable=False)
     price: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), default="USD")

@@ -300,7 +300,7 @@ async def _send_pending_transfer_notifications() -> None:
             try:
                 await bot.send_message(
                     telegram_id,
-                    f"✅ Deposit Successful!\n\nAmount: {amount.normalize()} USDT\nNetwork: BNB Smart Chain (BEP20)\n"
+                    f"✅ Deposit Successful!\n\nAmount: {amount.normalize()} USDT\nNetwork: BSC\n"
                     f"New Balance: {balance.normalize()} USD\nHash: {tx_hash}",
                 )
             except Exception as exc:

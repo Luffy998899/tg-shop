@@ -16,7 +16,7 @@ from app.core.db import get_session
 from app.core.config import get_settings
 from app.models.entities import Admin, AdminRole, AuditLog, BlockchainTransaction, Broadcast, BroadcastDelivery, Category, Coupon, CustomerTier, DeliveryMode, DepositAddress, DepositInvoice, DepositSweep, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, ProductBulkPrice, ReplacementRequest, Setting, User, Wallet, WalletTransaction
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
-from app.services.catalog import load_product_notice_templates, product_added_notice, stock_added_notice
+from app.services.catalog import product_added_notice, stock_added_notice
 from app.services.payments.alchemy import is_bsc_address_activity, verify_webhook_signature
 from app.services.orders import deliver_manual_order
 from app.services.payments.sweeper import queue_bnb_recovery
@@ -78,6 +78,8 @@ class ProductWrite(BaseModel):
     restock_emoji: str = Field(default="✅", min_length=1, max_length=16)
     restock_emoji_id: str = Field(default="", max_length=32)
     description: str = Field(default="", max_length=10000)
+    announcement_message: str = Field(default="", max_length=2800)
+    restock_message: str = Field(default="", max_length=2800)
     delivery_instructions: str = Field(default="", max_length=2800)
     price: Decimal = Field(ge=0, max_digits=16, decimal_places=2)
     delivery_mode: DeliveryMode = DeliveryMode.MANUAL_ADMIN
@@ -1212,7 +1214,9 @@ def _admin_product_data(product: Product, inventory_count: int = 0) -> dict:
     return {"id": str(product.id), "category_id": str(product.category_id) if product.category_id else None, "name": product.name,
             "emoji": product.emoji, "emoji_id": product.emoji_id,
             "restock_emoji": product.restock_emoji, "restock_emoji_id": product.restock_emoji_id,
-            "description": product.description, "delivery_instructions": product.delivery_instructions, "price": str(product.price), "currency": product.currency,
+            "description": product.description, "announcement_message": product.announcement_message,
+            "restock_message": product.restock_message,
+            "delivery_instructions": product.delivery_instructions, "price": str(product.price), "currency": product.currency,
             "delivery_mode": product.delivery_mode.value, "warranty_days": product.warranty_days,
             "is_active": product.is_active, "inventory_count": inventory_count}
 
@@ -1397,10 +1401,9 @@ async def create_admin_product(payload: ProductWrite, session: AsyncSession = De
     if payload.bulk_prices:
         session.add_all([ProductBulkPrice(product_id=product.id, **tier.model_dump()) for tier in payload.bulk_prices])
     session.add(AuditLog(admin_id=admin.id, action="product.create", entity_type="product", entity_id=str(product.id), details={"name": product.name}))
-    templates = await load_product_notice_templates(session)
     await _queue_product_notice(
         session, admin, product,
-        product_added_notice(product, 0, templates["product"]),
+        product_added_notice(product, 0),
         "details",
     )
     await session.commit()
@@ -1460,10 +1463,9 @@ async def add_admin_product_stock(product_id: UUID, payload: StockImport, sessio
     available = await session.scalar(select(func.count()).select_from(InventoryItem).where(
         InventoryItem.product_id == product.id, InventoryItem.status == InventoryStatus.AVAILABLE)) or 0
     if added and product.is_active:
-        templates = await load_product_notice_templates(session)
         await _queue_product_notice(
             session, admin, product,
-            stock_added_notice(product, added, available, templates["restock"]),
+            stock_added_notice(product, added, available),
             "buy",
         )
     await session.commit()

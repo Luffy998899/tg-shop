@@ -30,7 +30,7 @@ from app.services.telegram_orders import delivered_order_message
 from app.services.payments.invoices import create_bep20_invoice, format_payment_amount
 from app.services.payments.addresses import get_or_create_bsc_deposit_address, register_bsc_webhook_address
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
-from app.services.catalog import TEMPLATE_KEY, custom_emoji_markup, format_warranty, load_product_notice_templates, product_added_notice, stock_added_notice
+from app.services.catalog import custom_emoji_markup, format_warranty, product_added_notice, stock_added_notice
 from app.services.wallet import post_wallet_transaction
 
 logging.basicConfig(level=logging.INFO)
@@ -116,19 +116,13 @@ class StockAdd(StatesGroup):
     items = State()
 
 
-class ProductNoticeTemplate(StatesGroup):
-    waiting = State()
-
-
 def quick_menu(ui: dict) -> ReplyKeyboardMarkup:
     buttons = [item for item in ui["buttons"] if item.get("enabled") and item.get("action") != "url"]
     width = ui["buttons_per_row"]
     keyboard = []
     for start in range(0, min(len(buttons), 6), width):
         keyboard.append([KeyboardButton(
-            text=(item["quick_label"] if CUSTOM_EMOJIS_ENABLED and item.get("emoji_id")
-                  else f"{item.get('emoji', '')} {item['quick_label']}".strip()),
-            icon_custom_emoji_id=(item.get("emoji_id") if CUSTOM_EMOJIS_ENABLED else None) or None,
+            text=item["quick_label"],
             style=item.get("style") or None)
                          for item in buttons[start:start + width]])
     return ReplyKeyboardMarkup(
@@ -147,9 +141,7 @@ def icon_button(text: str, key: str, *, callback_data: str | None = None,
         kwargs["callback_data"] = callback_data
     if url is not None:
         kwargs["url"] = url
-    if emoji_id and CUSTOM_EMOJIS_ENABLED:
-        kwargs["icon_custom_emoji_id"] = emoji_id
-    elif fallback_emoji:
+    if fallback_emoji:
         kwargs["text"] = f"{fallback_emoji} {text}"
     if style:
         kwargs["style"] = style
@@ -698,7 +690,6 @@ async def help_command(message: Message) -> None:
                 text += "\n/credit @username amount [reason] · Credit a wallet"
             if "*" in permissions or "products:manage" in permissions:
                 text += "\n/products · Manage products and stock\n/product_add · Create a product"
-                text += "\n/set_product_format · Set product announcement layout\n/set_restock_format · Set restock layout"
     await message.answer(text + "\n\nSupport: @" + get_settings().support_username)
 
 
@@ -859,12 +850,6 @@ async def product_callback(query: CallbackQuery) -> None:
         f"<b>Description</b>\n<blockquote>{escape(product.description or 'No description provided.')}</blockquote>\n\n"
         f"<i>{'Automatic delivery after payment.' if automatic else 'An admin will deliver this product after payment.'}</i>\n\n{status}"
     )
-    if product.delivery_instructions.strip():
-        detail_text += (
-            "\n\n<b>How To Redeem</b>\n"
-            "<i>Follow these steps carefully:</i>\n"
-            f"<blockquote>{escape(product.delivery_instructions.strip())}</blockquote>"
-        )
     await _edit_if_changed(query.message, detail_text, reply_markup=markup, parse_mode="HTML")
     await query.answer()
 
@@ -991,8 +976,6 @@ async def admin_pending(message: Message) -> None:
         lines.append("\n/credit @username amount [reason] · Admin-only wallet credit")
     if can_manage_products:
         lines.append("\n/products · List and manage products\n/product_add · Create a product")
-        lines.append("/set_product_format · Set product announcement layout")
-        lines.append("/set_restock_format · Set restock announcement layout")
     if not can_deliver and not can_credit and not can_manage_products:
         lines.append("Your role has no Telegram admin actions assigned. Use the web panel for your permitted tasks.")
     await message.answer("\n".join(lines), parse_mode="HTML")
@@ -1029,77 +1012,20 @@ async def cancel_admin_flow(message: Message, state: FSMContext) -> None:
         await message.answer("There is no active action to cancel.")
 
 
-async def _begin_product_notice_template(message: Message, state: FSMContext, kind: str) -> None:
+@dp.message(Command("set_product_format"))
+async def set_product_format_start(message: Message) -> None:
     if not message.from_user or not await _product_admin(message.from_user.id):
         await message.answer("Access denied.")
         return
-    await state.clear()
-    await state.update_data(template_kind=kind)
-    await state.set_state(ProductNoticeTemplate.waiting)
-    specific_emoji = "{product_emoji}" if kind == "product" else "{restock_emoji}"
-    await message.answer(
-        f"Send the announcement message in the layout you want to save. "
-        f"Required: {{product_name}}, {{stock}}, {{warranty}}, {{price}}" +
-        (", {added}" if kind == "restock" else "") +
-        f". Optional: {specific_emoji}. Product and restock icons are inserted automatically where needed.\n"
-        "Text formatting and custom emojis are kept. Send /cancel to stop."
-    )
-
-
-@dp.message(Command("set_product_format"))
-async def set_product_format_start(message: Message, state: FSMContext) -> None:
-    await _begin_product_notice_template(message, state, "product")
+    await message.answer("Open Products in the admin panel, edit a product, and add its announcement text under Customer announcements. Price, warranty, description, and stock are added automatically.")
 
 
 @dp.message(Command("set_restock_format"))
-async def set_restock_format_start(message: Message, state: FSMContext) -> None:
-    await _begin_product_notice_template(message, state, "restock")
-
-
-@dp.message(ProductNoticeTemplate.waiting)
-async def save_product_notice_template(message: Message, state: FSMContext) -> None:
+async def set_restock_format_start(message: Message) -> None:
     if not message.from_user or not await _product_admin(message.from_user.id):
-        await state.clear()
         await message.answer("Access denied.")
         return
-    template = message.html_text
-    if not template or not template.strip():
-        await message.answer("Please send a text message with the layout. Send /cancel to stop.")
-        return
-    if len(template) > 3500:
-        await message.answer("That layout is too long. Keep it under 3,500 characters and send it again.")
-        return
-    data = await state.get_data()
-    kind = data.get("template_kind")
-    required = {"product_name", "stock", "warranty", "price"}
-    if kind == "restock":
-        required.add("added")
-    present = {name for name in ("product_name", "product_emoji", "restock_emoji", "added", "stock", "warranty", "price")
-               if "{" + name + "}" in template}
-    missing = sorted(required - present)
-    if missing:
-        await message.answer("Add the required placeholders: " + ", ".join("{" + name + "}" for name in missing))
-        return
-    admin_id = await _product_admin(message.from_user.id)
-    async with SessionLocal() as session, session.begin():
-        setting = await session.scalar(select(Setting).where(Setting.key == TEMPLATE_KEY).with_for_update())
-        try:
-            templates = json.loads(setting.value) if setting else {}
-        except (TypeError, json.JSONDecodeError):
-            templates = {}
-        if not isinstance(templates, dict):
-            templates = {}
-        templates[kind] = template
-        encoded = json.dumps(templates, ensure_ascii=False)
-        if setting:
-            setting.value = encoded
-        else:
-            session.add(Setting(key=TEMPLATE_KEY, value=encoded))
-        session.add(AuditLog(admin_id=admin_id, action="bot.product_notice_template.update",
-                             entity_type="setting", entity_id=TEMPLATE_KEY, details={"kind": kind}))
-    await state.clear()
-    label = "restock" if kind == "restock" else "product"
-    await message.answer(f"✅ Saved the {label} announcement layout. Future posts will use it.")
+    await message.answer("Open Products in the admin panel, edit a product, and add its restock text under Customer announcements. Added quantity, total stock, warranty, and price are added automatically.")
 
 
 def _admin_product_keyboard(products: list[Product]) -> InlineKeyboardMarkup:
@@ -1302,9 +1228,8 @@ async def product_add_stock(message: Message, state: FSMContext) -> None:
                 added += 1
             session.add(AuditLog(admin_id=admin_id, action="product.create.telegram", entity_type="product",
                                  entity_id=str(product.id), details={"name": product.name, "stock_added": added}))
-            templates = await load_product_notice_templates(session)
             await _queue_bot_product_notice(session, admin_id, product,
-                product_added_notice(product, added, templates["product"]), "details")
+                product_added_notice(product, added), "details")
             product_name, product_id = product.name, product.id
     except (RuntimeError, ValueError) as exc:
         await message.answer(f"Could not create product: {escape(str(exc))}")
@@ -1557,9 +1482,8 @@ async def product_admin_stock_add_finish(message: Message, state: FSMContext) ->
         session.add(AuditLog(admin_id=admin_id, action="inventory.import.telegram", entity_type="product",
                              entity_id=str(product.id), details={"added": added, "submitted": len(items)}))
         if added and product.is_active:
-            templates = await load_product_notice_templates(session)
             await _queue_bot_product_notice(session, admin_id, product,
-                stock_added_notice(product, added, available, templates["restock"]), "buy")
+                stock_added_notice(product, added, available), "buy")
     await state.clear()
     await message.answer(f"✅ Added {added} item(s); skipped {len(items)-added} duplicate(s). Available stock: {available}.")
 
@@ -1806,7 +1730,7 @@ async def order_history_detail(query: CallbackQuery) -> None:
         detail += "\n\n<b>Your delivery:</b>\n" + "\n".join(f"{i}. <code>{escape(line)}</code>" for i, line in enumerate(codes, 1))
     elif order.status == OrderStatus.PAID_AWAITING_ADMIN:
         detail += "\n\nYour order is waiting for admin delivery."
-    if product and product.delivery_instructions.strip():
+    if delivery and product and product.delivery_instructions.strip():
         detail += "\n\n<b>How To Redeem</b>\n<i>Follow these steps carefully:</i>\n<blockquote>" + escape(product.delivery_instructions.strip()) + "</blockquote>"
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="‹ Purchase history", callback_data="orders:list")],
@@ -1848,7 +1772,11 @@ async def configured_quick_menu(message: Message) -> None:
     async with SessionLocal() as session:
         ui = await load_bot_ui(session)
     button = next((item for item in ui["buttons"] if item.get("enabled") and
-                   message.text in {item["label"], item["quick_label"]}), None)
+                   message.text in {
+                       item["label"], item["quick_label"],
+                       f"{item.get('emoji', '')} {item['label']}".strip(),
+                       f"{item.get('emoji', '')} {item['quick_label']}".strip(),
+                   }), None)
     if not button:
         return
     action = button["action"]

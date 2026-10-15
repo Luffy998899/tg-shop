@@ -91,6 +91,10 @@ class DepositAmount(StatesGroup):
     waiting_custom = State()
 
 
+class ProductQuantity(StatesGroup):
+    waiting_custom = State()
+
+
 class ProductCreate(StatesGroup):
     name = State()
     price = State()
@@ -818,7 +822,7 @@ async def product_callback(query: CallbackQuery) -> None:
         await query.answer("Invalid product", show_alert=True)
         return
     async with SessionLocal() as session:
-        product = await session.get(Product, product_uuid)
+        product = await session.scalar(select(Product).where(Product.id == product_uuid).options(selectinload(Product.bulk_prices)))
         stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(
             InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.AVAILABLE))
         sold_count = await session.scalar(select(func.count()).select_from(InventoryItem).where(
@@ -830,18 +834,22 @@ async def product_callback(query: CallbackQuery) -> None:
     automatic = product.delivery_mode.value == "AUTO"
     available = stock or 0
     status = f"In stock: {available}" if automatic and available else ("Sold out" if automatic else "Delivered by an admin")
-    buy_button = icon_button("Buy Now" if not automatic or available else "Sold out", "buy" if not automatic or available else "sold_out",
-                             callback_data=f"buy:{product.id}:1", style="success" if not automatic or available else "danger",
+    buy_button = icon_button("Choose quantity" if not automatic or available else "Sold out", "buy" if not automatic or available else "sold_out",
+                             callback_data=f"quantity:{product.id}" if not automatic or available else f"buy:{product.id}:1", style="success" if not automatic or available else "danger",
                              emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop"))
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [buy_button],
         [icon_button("Back", "back", callback_data=(f"category:{product.category_id}:0" if product.category_id else f"products:{'uncategorized' if scope and scope[0] == 'u' else 'all'}:0"), emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop")),
          icon_button("Home", "home", callback_data="home", emoji_id=menu_icon_id(ui, "home"), fallback_emoji=menu_icon_emoji(ui, "home"))],
     ])
+    bulk_pricing = ("<b>Bulk pricing:</b> " + ", ".join(
+        f"{tier.min_quantity}+ × ${tier.unit_price:.2f} each"
+        for tier in sorted(product.bulk_prices, key=lambda item: item.min_quantity)) + "\n") if product.bulk_prices else ""
     detail_text = (
         f"<b>{custom_emoji_markup(product.emoji, product.emoji_id)} {escape(product.name)}</b>\n\n"
         "<blockquote>"
-        f"<b>Price:</b> ${product.price:.2f}\n"
+        f"<b>Price:</b> ${product.price:.2f} each\n"
+        f"{bulk_pricing}"
         f"<b>Warranty:</b> {escape(format_warranty(product.warranty_days))}\n"
         f"<b>Stock:</b> {available if automatic else 'Admin delivery'}\n"
         f"<b>Type:</b> {'Automatic' if automatic else 'Manual delivery'}\n"
@@ -854,8 +862,105 @@ async def product_callback(query: CallbackQuery) -> None:
     await query.answer()
 
 
+@dp.callback_query(F.data.startswith("quantity:"))
+async def quantity_callback(query: CallbackQuery, state: FSMContext) -> None:
+    if not query.from_user:
+        return
+    try:
+        product_uuid = UUID(query.data.split(":", 1)[1])
+    except ValueError:
+        await query.answer("Invalid product", show_alert=True)
+        return
+    async with SessionLocal() as session:
+        product = await session.scalar(select(Product).where(Product.id == product_uuid).options(selectinload(Product.bulk_prices)))
+        stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(
+            InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.AVAILABLE))
+        ui = await load_bot_ui(session)
+    if not product or not product.is_active:
+        await query.answer("This product is no longer available.", show_alert=True)
+        return
+    automatic = product.delivery_mode.value == "AUTO"
+    available = stock or 0
+    if automatic and not available:
+        await query.answer("This product is sold out.", show_alert=True)
+        return
+    quantities = [1] + [tier.min_quantity for tier in sorted(product.bulk_prices, key=lambda item: item.min_quantity)
+                        if tier.min_quantity <= 100 and (not automatic or tier.min_quantity <= available)]
+    rows = []
+    for quantity in quantities:
+        tiers = [tier for tier in product.bulk_prices if tier.min_quantity <= quantity]
+        unit_price = max(tiers, key=lambda tier: tier.min_quantity).unit_price if tiers else product.price
+        rows.append([icon_button(f"{quantity} · ${unit_price:.2f} each", "buy",
+                                 callback_data=f"buy:{product.id}:{quantity}", style="success",
+                                 emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop"))])
+    rows.append([icon_button("Custom quantity", "edit", callback_data=f"quantity-custom:{product.id}")])
+    rows.append([icon_button("‹ Back to product", "back", callback_data=f"product:{product.id}:a"), icon_button("⌂ Home", "home", callback_data="home")])
+    await state.clear()
+    await _edit_if_changed(query.message,
+                           f"<b>{escape(product.name)}</b>\n\nChoose how many to buy. Bulk prices apply to every item once you reach that quantity.\n\nMaximum: 100" + (f" · In stock: {available}" if automatic else ""),
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    await query.answer()
+
+
+@dp.callback_query(F.data.startswith("quantity-custom:"))
+async def custom_quantity_start(query: CallbackQuery, state: FSMContext) -> None:
+    product_id = query.data.split(":", 1)[1]
+    try:
+        UUID(product_id)
+    except ValueError:
+        await query.answer("Invalid product", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(product_id=product_id)
+    await state.set_state(ProductQuantity.waiting_custom)
+    await query.message.answer("Enter the quantity you want to buy (1–100). Bulk pricing will be applied automatically. Send /cancel to go back.")
+    await query.answer()
+
+
+@dp.message(ProductQuantity.waiting_custom)
+async def custom_quantity_input(message: Message, state: FSMContext) -> None:
+    raw = (message.text or "").strip()
+    if not raw.isdecimal() or not 1 <= int(raw) <= 100:
+        await message.answer("Enter a whole number from 1 to 100, or send /cancel.")
+        return
+    data = await state.get_data()
+    try:
+        product_uuid = UUID(data.get("product_id", ""))
+    except ValueError:
+        await state.clear()
+        await message.answer("That product is no longer available. Open the shop and try again.")
+        return
+    quantity = int(raw)
+    async with SessionLocal() as session:
+        product = await session.scalar(select(Product).where(Product.id == product_uuid).options(selectinload(Product.bulk_prices)))
+        stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(
+            InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.AVAILABLE))
+        ui = await load_bot_ui(session)
+    if not product or not product.is_active:
+        await state.clear()
+        await message.answer("This product is no longer available.")
+        return
+    if product.delivery_mode.value == "AUTO" and quantity > (stock or 0):
+        await message.answer(f"Only {stock or 0} are in stock. Enter a quantity from 1 to {min(stock or 0, 100)}, or /cancel.")
+        return
+    unit_price = await quote_unit_price_from_product(product, quantity)
+    await state.clear()
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [icon_button("Review checkout", "buy", callback_data=f"buy:{product.id}:{quantity}", style="success",
+                     emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop"))],
+        [icon_button("⌂ Home", "home", callback_data="home")],
+    ])
+    await message.answer(f"<b>{escape(product.name)} × {quantity}</b>\nUnit price: ${unit_price:.2f}\nTotal: ${unit_price * quantity:.2f}",
+                         reply_markup=keyboard, parse_mode="HTML")
+
+
+async def quote_unit_price_from_product(product: Product, quantity: int) -> Decimal:
+    tiers = [tier for tier in product.bulk_prices if tier.min_quantity <= quantity]
+    return max(tiers, key=lambda tier: tier.min_quantity).unit_price if tiers else product.price
+
+
 @dp.callback_query(F.data.startswith("buy:"))
-async def buy_callback(query: CallbackQuery) -> None:
+async def buy_callback(query: CallbackQuery, state: FSMContext) -> None:
     if not query.from_user:
         return
     _, product_id, quantity = query.data.split(":")
@@ -866,17 +971,23 @@ async def buy_callback(query: CallbackQuery) -> None:
             user = await session.scalar(select(User).where(User.telegram_id == query.from_user.id))
             if not user:
                 raise ValueError("Please send /start first.")
-            product = await session.get(Product, product_uuid)
+            product = await session.scalar(select(Product).where(Product.id == product_uuid).options(selectinload(Product.bulk_prices)))
             wallet = await session.scalar(select(Wallet).where(Wallet.user_id == user.id))
             ui = await load_bot_ui(session)
+            stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(
+                InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.AVAILABLE))
         if not product or not product.is_active:
             raise ValueError("This product is no longer available.")
         if qty < 1 or qty > 100:
             raise ValueError("Invalid quantity.")
+        if product.delivery_mode.value == "AUTO" and qty > (stock or 0):
+            await query.answer(f"Only {stock or 0} are in stock.", show_alert=True)
+            return
     except ValueError as exc:
         await query.answer(str(exc), show_alert=True)
         return
-    total = product.price * qty
+    unit_price = await quote_unit_price_from_product(product, qty)
+    total = unit_price * qty
     balance = wallet.balance if wallet else Decimal("0.00")
     choices = []
     if balance >= total:
@@ -893,6 +1004,7 @@ async def buy_callback(query: CallbackQuery) -> None:
     choices.append([icon_button("‹ Back to product", "back", callback_data=f"product:{product.id}:a"), icon_button("⌂ Home", "home", callback_data="home")])
     await _edit_if_changed(query.message, f"<b>Checkout</b>\n\n{escape(product.name)} × {qty}\nTotal: <b>${total:.2f}</b>\nWallet balance: ${format_wallet_balance(balance)}\n\n{'Pay with your wallet:' if balance >= total else 'Add funds to your wallet to complete this purchase:'}",
                                   reply_markup=InlineKeyboardMarkup(inline_keyboard=choices), parse_mode="HTML")
+    await state.clear()
     await query.answer()
 
 
@@ -1005,9 +1117,10 @@ async def _queue_bot_product_notice(session, admin_id, product: Product, message
 
 @dp.message(Command("cancel"))
 async def cancel_admin_flow(message: Message, state: FSMContext) -> None:
-    if await state.get_state():
+    current_state = await state.get_state()
+    if current_state:
         await state.clear()
-        await message.answer("Admin action cancelled.")
+        await message.answer("Custom quantity canceled. Open the product again to choose a quantity." if current_state == ProductQuantity.waiting_custom.state else "Admin action cancelled.")
     else:
         await message.answer("There is no active action to cancel.")
 

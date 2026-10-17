@@ -30,7 +30,7 @@ from app.services.telegram_orders import delivered_order_message
 from app.services.payments.invoices import create_bep20_invoice, format_payment_amount
 from app.services.payments.addresses import get_or_create_bsc_deposit_address, register_bsc_webhook_address
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
-from app.services.catalog import custom_emoji_markup, format_warranty, product_added_notice, stock_added_notice
+from app.services.catalog import custom_emoji_markup, format_warranty, product_added_notice, stock_added_notice, render_product_text, button_emoji_parts
 from app.services.wallet import post_wallet_transaction
 
 logging.basicConfig(level=logging.INFO)
@@ -140,13 +140,11 @@ def quick_menu(ui: dict) -> ReplyKeyboardMarkup:
 def icon_button(text: str, key: str, *, callback_data: str | None = None,
                 url: str | None = None, style: str | None = None,
                 emoji_id: str | None = None, fallback_emoji: str = "") -> InlineKeyboardButton:
-    kwargs = {"text": text}
+    kwargs = button_emoji_parts(text, emoji_id, fallback_emoji)
     if callback_data is not None:
         kwargs["callback_data"] = callback_data
     if url is not None:
         kwargs["url"] = url
-    if fallback_emoji:
-        kwargs["text"] = f"{fallback_emoji} {text}"
     if style:
         kwargs["style"] = style
     return InlineKeyboardButton(**kwargs)
@@ -222,7 +220,8 @@ def welcome_text(name: str, ui: dict) -> str:
             emoji, emoji_id = item.get("emoji", ""), str(item.get("emoji_id", ""))
             if CUSTOM_EMOJIS_ENABLED and emoji and emoji_id.isdigit():
                 rendered = rendered.replace(escape(emoji), f'<tg-emoji emoji-id="{emoji_id}">{escape(emoji)}</tg-emoji>')
-        return rendered
+        return re.sub(r":([0-9]{1,32}):",
+                      lambda match: custom_emoji_markup("✨", match.group(1)), rendered)
 
     def format_text(value: str) -> str:
         safe = render_emojis(value)
@@ -855,7 +854,7 @@ async def product_callback(query: CallbackQuery) -> None:
         f"<b>Type:</b> {'Automatic' if automatic else 'Manual delivery'}\n"
         f"<b>Sold:</b> {sold_count or 0} items"
         "</blockquote>\n\n"
-        f"<b>Description</b>\n<blockquote>{escape(product.description or 'No description provided.')}</blockquote>\n\n"
+        f"<b>Description</b>\n<blockquote>{render_product_text(product.description or 'No description provided.')}</blockquote>\n\n"
         f"<i>{'Automatic delivery after payment.' if automatic else 'An admin will deliver this product after payment.'}</i>\n\n{status}"
     )
     await _edit_if_changed(query.message, detail_text, reply_markup=markup, parse_mode="HTML")

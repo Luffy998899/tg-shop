@@ -1,4 +1,25 @@
 import html
+import re
+
+
+def render_product_text(value: str) -> str:
+    """Escape user text and translate :numeric_id: into Telegram custom emoji."""
+    return re.sub(r":([0-9]{1,32}):",
+                  lambda match: custom_emoji_markup("✨", match.group(1)),
+                  html.escape(str(value or "")))
+
+
+def button_emoji_parts(text: str, emoji_id: str | None = None,
+                       fallback_emoji: str = "") -> dict:
+    """Buttons support a single custom icon, separately from plain label text."""
+    match = re.search(r":([0-9]{1,32}):", text)
+    if match:
+        emoji_id = match.group(1)
+        text = text[:match.start()] + text[match.end():]
+        text = re.sub(r":[0-9]{1,32}:", "✨", text).strip()
+    if emoji_id and re.fullmatch(r"[0-9]{1,32}", str(emoji_id)):
+        return {"text": text, "icon_custom_emoji_id": str(emoji_id)}
+    return {"text": f"{fallback_emoji} {text}".strip()}
 
 
 def format_warranty(days: int) -> str:
@@ -16,21 +37,29 @@ def format_warranty(days: int) -> str:
 def _product_notice(product, *, stock: int, added: int | None = None) -> str:
     """Build an announcement with per-product copy and automatically added facts."""
     name = f"{custom_emoji_markup(product.emoji, product.emoji_id)} {html.escape(str(product.name))}"
-    description = html.escape(str(product.description or ""))
+    description = render_product_text(product.description or "")
     price = html.escape(f"{product.price:.2f}")
     warranty = html.escape(format_warranty(product.warranty_days))
     if added is None:
-        message = html.escape(str(getattr(product, "announcement_message", "") or "").strip())
+        message = render_product_text(str(getattr(product, "announcement_message", "") or "").strip())
         details = [f"🛡 Warranty: {warranty}", f"💵 Price: ${price}", f"📦 Stock: {stock}"]
     else:
-        message = html.escape(str(getattr(product, "restock_message", "") or "").strip())
-        details = [f"🛡 Warranty: {warranty}",
-                   f"{custom_emoji_markup(product.restock_emoji, product.restock_emoji_id)} Added: {added}",
-                   f"📦 Total available stock: {stock}", f"💵 Price: ${price}"]
+        template = str(getattr(product, "restock_message", "") or "").strip()
+        if template:
+            values = {"added": str(added), "stock": str(stock),
+                      "warranty": format_warranty(product.warranty_days),
+                      "price": f"${product.price:.2f}"}
+            text = re.sub(r"\{(added|stock|warranty|price)\}",
+                          lambda match: values[match.group(1)], template)
+            return render_product_text(text)
+        message = ""
+        details = [f"{custom_emoji_markup(product.restock_emoji, product.restock_emoji_id)} Added: {added}",
+                   f"➡️ Warranty: {warranty}",
+                   f"➡️ Current stock: {stock}", f"➡️ Price: ${price}"]
     parts = [f"<b>{name}</b>"]
     if message:
         parts.append(message)
-    if description:
+    if description and added is None:
         parts.append(description)
     parts.append("\n".join(details))
     return "\n\n".join(parts)

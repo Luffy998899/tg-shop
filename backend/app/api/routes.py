@@ -86,6 +86,13 @@ class ProductWrite(BaseModel):
     warranty_days: int = Field(default=7, ge=0, le=3650)
     bulk_prices: list[BulkPriceWrite] | None = Field(default=None, max_length=30)
 
+    @field_validator("bulk_prices")
+    @classmethod
+    def unique_bulk_quantities(cls, value: list[BulkPriceWrite] | None):
+        if value is not None and len({tier.min_quantity for tier in value}) != len(value):
+            raise ValueError("Each bulk price must have a unique minimum quantity")
+        return value
+
     @field_validator("name")
     @classmethod
     def clean_name(cls, value: str) -> str:
@@ -1413,7 +1420,8 @@ async def create_admin_product(payload: ProductWrite, session: AsyncSession = De
 
 @router.patch("/admin/products/{product_id}", dependencies=[Depends(require_admin_token)])
 async def update_admin_product(product_id: UUID, payload: ProductWrite, session: AsyncSession = Depends(get_session)):
-    product = await session.scalar(select(Product).where(Product.id == product_id).options(selectinload(Product.bulk_prices)))
+    product = await session.scalar(select(Product).where(Product.id == product_id)
+                                   .options(selectinload(Product.bulk_prices)).with_for_update())
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     category = await session.get(Category, payload.category_id) if payload.category_id else None
@@ -1423,11 +1431,22 @@ async def update_admin_product(product_id: UUID, payload: ProductWrite, session:
     for key, value in payload.model_dump(exclude={"bulk_prices"}).items():
         setattr(product, key, value)
     if payload.bulk_prices is not None:
-        product.bulk_prices = [ProductBulkPrice(product_id=product.id, **tier.model_dump()) for tier in payload.bulk_prices]
+        # Reuse rows with the same quantity: INSERTs are flushed before orphan
+        # DELETEs, so replacing every row violates (product_id, min_quantity).
+        existing = {tier.min_quantity: tier for tier in product.bulk_prices}
+        tiers = []
+        for tier in payload.bulk_prices:
+            row = existing.get(tier.min_quantity)
+            if row is None:
+                row = ProductBulkPrice(product_id=product.id, **tier.model_dump())
+            else:
+                row.unit_price = tier.unit_price
+            tiers.append(row)
+        product.bulk_prices = tiers
     session.add(AuditLog(admin_id=admin.id, action="product.update", entity_type="product", entity_id=str(product.id), details={"name": product.name}))
     await session.commit()
     await session.refresh(product)
-    return {**_admin_product_data(product), "bulk_prices": [{"min_quantity": tier.min_quantity, "unit_price": str(tier.unit_price)} for tier in payload.bulk_prices or []]}
+    return (await _admin_product_data_with_stock(session, [product]))[0]
 
 
 @router.patch("/admin/products/{product_id}/status", dependencies=[Depends(require_admin_token)])

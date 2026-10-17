@@ -174,16 +174,20 @@ async function proxyAdminRequest(request: NextRequest) {
     if (apiBase.protocol !== "http:" && apiBase.protocol !== "https:") {
       throw new Error("API_INTERNAL_URL must use http:// or https://");
     }
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: "application/json" };
     let body: string | undefined;
     if (["POST", "PATCH", "PUT"].includes(request.method)) {
       headers["Content-Type"] = "application/json";
-      body = JSON.stringify(await request.json());
+      try {
+        body = JSON.stringify(await request.json());
+      } catch {
+        return NextResponse.json({ error: "Request body must be valid JSON." }, { status: 400 });
+      }
     }
     if (!["GET", "POST", "PATCH", "PUT", "DELETE"].includes(request.method) ||
         (request.method !== "GET" && resource !== "catalog" && resource !== "bot-ui" &&
           !(request.method === "POST" && (resource === "stock" || resource === "categories" || resource === "broadcasts" ||
-            resource === "coupons" || resource === "tiers" || resource === "roles" || resource === "admins" ||
+            resource === "coupons" || resource === "tiers" || resource === "roles" || resource === "admins" || resource === "wallet-credit" ||
             (resource === "orders" && request.nextUrl.searchParams.get("action") === "deliver") || resource === "customers" || resource === "deposit-sweep-all" || resource === "deposit-bnb-recoveries")) &&
           !(request.method === "PATCH" && ["orders", "coupons", "replacements", "admins", "categories", "stock"].includes(resource ?? "")) &&
           !(request.method === "PUT" && ["tiers", "roles"].includes(resource ?? "")) &&
@@ -195,11 +199,23 @@ async function proxyAdminRequest(request: NextRequest) {
       headers,
       body,
       cache: "no-store",
+      signal: AbortSignal.timeout(30_000),
     });
     const responseBody = await upstream.text();
     if (!responseBody) return new NextResponse(null, { status: upstream.status });
     try {
-      return NextResponse.json(JSON.parse(responseBody), { status: upstream.status });
+      const data = JSON.parse(responseBody);
+      // FastAPI validation errors are arrays; present their messages in the web
+      // forms instead of turning them into "[object Object]".
+      if (Array.isArray(data?.detail)) {
+        data.detail = data.detail.map((issue: { loc?: (string | number)[]; msg?: string }) =>
+          `${(issue.loc ?? []).filter((part) => part !== "body").join(".")}: ${issue.msg ?? "Invalid value"}`
+        ).join("; ");
+      }
+      if (data?.error_reference && typeof data.detail === "string") {
+        data.detail += ` (Reference: ${data.error_reference})`;
+      }
+      return NextResponse.json(data, { status: upstream.status });
     } catch {
       // FastAPI/proxies can return plain text or HTML for unhandled errors. Keep
       // the upstream status visible instead of replacing it with a JSON parse error.

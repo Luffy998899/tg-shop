@@ -70,7 +70,7 @@ async def _call_with_custom_emoji_fallback(call, text: str, kwargs: dict):
     except TelegramBadRequest as exc:
         # Unchanged edits and unrelated API errors must never strip valid icons.
         error = str(exc).lower()
-        if not any(reason in error for reason in ("document_invalid", "custom emoji", "custom_emoji", "emoji_id_invalid", "emoji id")):
+        if not any(reason in error for reason in ("emoji", "document_invalid", "button_icon_invalid", "can't parse entities")):
             raise
         markup = kwargs.get("reply_markup")
         if not ("<tg-emoji" in text or _markup_has_custom_emoji(markup)):
@@ -217,7 +217,7 @@ def welcome_text(name: str, ui: dict) -> str:
         rendered = escape(value)
         for item in sorted(ui.get("text_emojis", []), key=lambda entry: len(entry.get("emoji", "")), reverse=True):
             emoji, emoji_id = item.get("emoji", ""), str(item.get("emoji_id", ""))
-            if CUSTOM_EMOJIS_ENABLED and emoji and emoji_id.isdigit():
+            if emoji and emoji_id.isdigit():
                 rendered = rendered.replace(escape(emoji), f'<tg-emoji emoji-id="{emoji_id}">{escape(emoji)}</tg-emoji>')
         return re.sub(r":([0-9]{1,32}):",
                       lambda match: custom_emoji_markup("✨", match.group(1)), rendered)
@@ -413,7 +413,9 @@ async def shop(message: Message) -> None:
         rows.append([InlineKeyboardButton(text=f"1/{pages}", callback_data="page:noop"),
                      icon_button("Next ›", "shop", callback_data="products:uncategorized:1")])
     rows.append([icon_button("↻ Refresh", "shop", callback_data="shop:home"), icon_button("Home", "home", callback_data="home", emoji_id=menu_icon_id(ui, "home"))])
-    await message.answer("<b>Shop</b>\n\nChoose a category or product:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    await _call_with_custom_emoji_fallback(
+        message.answer, "<b>Shop</b>\n\nChoose a category or product:",
+        {"reply_markup": InlineKeyboardMarkup(inline_keyboard=rows), "parse_mode": "HTML"})
 
 
 async def _show_product_page(target, *, page: int, category_id: UUID | None, title: str | None = None) -> None:
@@ -456,7 +458,8 @@ async def _show_product_page(target, *, page: int, category_id: UUID | None, tit
     text = f"<b>{escape(heading)}</b>\n\n<i>{total} products · page {page + 1} of {pages}. Tap one to see details.</i>" if total else f"<b>{escape(heading)}</b>\n\nNo products are available yet."
     markup = InlineKeyboardMarkup(inline_keyboard=rows)
     if isinstance(target, Message):
-        await target.answer(text, reply_markup=markup, parse_mode="HTML")
+        await _call_with_custom_emoji_fallback(
+            target.answer, text, {"reply_markup": markup, "parse_mode": "HTML"})
     else:
         await _edit_if_changed(target.message, text, reply_markup=markup, parse_mode="HTML")
         await target.answer()
@@ -788,7 +791,9 @@ async def _show_all_product_page(target, *, page: int) -> None:
     rows.append([icon_button("↻ Refresh", "shop", callback_data=f"products:all:{page}"), icon_button("⌂ Home", "home", callback_data="home")])
     text = f"<b>Shop</b>\n\n<i>{total} products · page {page + 1} of {pages}. Tap one to see details.</i>" if total else "<b>Shop</b>\n\nNo products are available yet."
     if isinstance(target, Message):
-        await target.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+        await _call_with_custom_emoji_fallback(
+            target.answer, text,
+            {"reply_markup": InlineKeyboardMarkup(inline_keyboard=rows), "parse_mode": "HTML"})
     else:
         await _edit_if_changed(target.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
         await target.answer()
@@ -1927,8 +1932,9 @@ async def configured_quick_menu(message: Message) -> None:
     elif action == "menu:api":
         await message.answer("API access is not enabled yet. Contact @" + get_settings().support_username)
     elif action == "home":
-        await message.answer(welcome_text(message.from_user.first_name if message.from_user else "there", ui),
-                             reply_markup=inline_menu(ui), parse_mode="HTML")
+        await _call_with_custom_emoji_fallback(
+            message.answer, welcome_text(message.from_user.first_name if message.from_user else "there", ui),
+            {"reply_markup": inline_menu(ui), "parse_mode": "HTML"})
 
 
 async def main() -> None:

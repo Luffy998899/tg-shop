@@ -366,8 +366,18 @@ export default function Home() {
         setAuthenticated(false);
         throw new Error("Your admin session expired. Sign in again.");
       }
-      if (!overviewResponse.ok || !paymentsResponse.ok || !productsResponse.ok || !categoryResponse.ok) {
-        throw new Error("The admin API could not load the dashboard.");
+      const failedRequest = [
+        { label: "Overview", response: overviewResponse },
+        { label: "Payments", response: paymentsResponse },
+        { label: "Products", response: productsResponse },
+        { label: "Categories", response: categoryResponse },
+      ].find(({ response }) => !response.ok);
+      if (failedRequest) {
+        const { label, response } = failedRequest;
+        const data = await response.json().catch(() => null);
+        const detail = typeof data?.detail === "string" ? data.detail
+          : typeof data?.error === "string" ? data.error : "The API request failed.";
+        throw new Error(`${label} could not load (HTTP ${response.status}): ${detail}`);
       }
       setOverview(await overviewResponse.json());
       const paymentPageData: PaymentPage = await paymentsResponse.json();

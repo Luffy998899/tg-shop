@@ -15,7 +15,7 @@ def test_neon_libpq_url_becomes_asyncpg_with_tls():
     assert parsed.host == "ep-example-pooler.us-east-2.aws.neon.tech"
     assert "sslmode" not in parsed.query
     assert "channel_binding" not in parsed.query
-    assert connect_args == {"timeout": 10, "ssl": "require"}
+    assert connect_args == {"timeout": 10, "prepared_statement_cache_size": 0, "statement_cache_size": 0, "ssl": "require"}
 
 
 def test_neon_url_enforces_tls_without_ssl_query():
@@ -23,7 +23,7 @@ def test_neon_url_enforces_tls_without_ssl_query():
         "postgresql://nova:secret@ep-example.neon.tech/nova"
     )
 
-    assert connect_args == {"timeout": 10, "ssl": "require"}
+    assert connect_args == {"timeout": 10, "prepared_statement_cache_size": 0, "statement_cache_size": 0, "ssl": "require"}
 
 
 def test_local_asyncpg_url_does_not_enable_ssl():
@@ -32,4 +32,4 @@ def test_local_asyncpg_url_does_not_enable_ssl():
     )
 
     assert make_url(url).drivername == "postgresql+asyncpg"
-    assert connect_args == {"timeout": 10}
+    assert connect_args == {"timeout": 10, "prepared_statement_cache_size": 0, "statement_cache_size": 0}

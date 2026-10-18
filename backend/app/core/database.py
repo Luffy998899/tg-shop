@@ -22,7 +22,13 @@ def async_database_config(database_url: str) -> tuple[str, dict[str, object]]:
     explicit_ssl = query.pop("ssl", None)
     url = url.set(query=query)
 
-    connect_args: dict[str, object] = {"timeout": 10}
+    # API migrations and bot/workers run in separate processes. Do not reuse
+    # prepared plans that can retain the previous schema after a deployment.
+    connect_args: dict[str, object] = {
+        "timeout": 10,
+        "prepared_statement_cache_size": 0,
+        "statement_cache_size": 0,
+    }
     ssl = explicit_ssl or sslmode
     if ssl is None and url.host and url.host.endswith(".neon.tech"):
         ssl = "require"

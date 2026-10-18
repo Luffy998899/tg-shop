@@ -39,7 +39,6 @@ invoice_timer_tasks: set[asyncio.Task] = set()
 REFERRAL_REWARD = Decimal("0.20")
 REFERRAL_CAP = Decimal("3.00")
 REFERRAL_LIMIT = 150
-CUSTOM_EMOJIS_ENABLED = True
 
 
 def _markup_has_custom_emoji(markup) -> bool:
@@ -66,14 +65,16 @@ def _markup_without_custom_emoji(markup):
 
 
 async def _call_with_custom_emoji_fallback(call, text: str, kwargs: dict):
-    global CUSTOM_EMOJIS_ENABLED
     try:
         return await call(text, **kwargs)
-    except TelegramBadRequest:
+    except TelegramBadRequest as exc:
+        # Unchanged edits and unrelated API errors must never strip valid icons.
+        error = str(exc).lower()
+        if not any(reason in error for reason in ("document_invalid", "custom emoji", "custom_emoji", "emoji_id_invalid", "emoji id")):
+            raise
         markup = kwargs.get("reply_markup")
         if not ("<tg-emoji" in text or _markup_has_custom_emoji(markup)):
             raise
-        CUSTOM_EMOJIS_ENABLED = False
         retry_kwargs = {**kwargs, "reply_markup": _markup_without_custom_emoji(markup)}
         fallback_text = re.sub(r'<tg-emoji\s+emoji-id="\d+"[^>]*>(.*?)</tg-emoji>', r"\1", text, flags=re.DOTALL)
         return await call(fallback_text, **retry_kwargs)
@@ -177,8 +178,6 @@ def inline_menu(ui: dict) -> InlineKeyboardMarkup:
 
 
 def menu_icon_id(ui: dict, key: str) -> str | None:
-    if not CUSTOM_EMOJIS_ENABLED:
-        return None
     return next((button.get("emoji_id") for button in ui["buttons"]
                  if button.get("id") == key and str(button.get("emoji_id", "")).isdigit()), None)
 
@@ -406,7 +405,8 @@ async def shop(message: Message) -> None:
     width = ui["buttons_per_row"]
     for start in range(0, len(categories), width):
         rows.append([icon_button(c.name, "category", callback_data=f"category:{c.id}:0",
-                                 emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop")) for c in categories[start:start + width]])
+                                 emoji_id=c.emoji.strip(":") if c.emoji.strip(":").isdigit() else None,
+                                 fallback_emoji=c.emoji if not c.emoji.strip(":").isdigit() else "🛍") for c in categories[start:start + width]])
     rows.extend(_product_item_rows(uncategorized_products, stock_counts, ui, "u"))
     if uncategorized_total > 10:
         pages = (uncategorized_total + 9) // 10
@@ -709,7 +709,8 @@ async def shop_callback(query: CallbackQuery) -> None:
     width = ui["buttons_per_row"]
     for start in range(0, len(categories), width):
         rows.append([icon_button(c.name, "category", callback_data=f"category:{c.id}:0", style="primary",
-                                 emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop")) for c in categories[start:start + width]])
+                                 emoji_id=c.emoji.strip(":") if c.emoji.strip(":").isdigit() else None,
+                                 fallback_emoji=c.emoji if not c.emoji.strip(":").isdigit() else "🛍") for c in categories[start:start + width]])
     rows.extend(_product_item_rows(uncategorized_products, stock_counts, ui, "u"))
     if uncategorized_total > 10:
         pages = (uncategorized_total + 9) // 10

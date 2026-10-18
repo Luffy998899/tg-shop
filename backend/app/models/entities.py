@@ -81,7 +81,7 @@ class Admin(Base, IDMixin, TimestampMixin):
 class Category(Base, IDMixin, TimestampMixin):
     __tablename__ = "categories"
     name: Mapped[str] = mapped_column(String(120), unique=True)
-    emoji: Mapped[str] = mapped_column(String(16), default="🛍")
+    emoji: Mapped[str] = mapped_column(String(34), default="🛍")
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 

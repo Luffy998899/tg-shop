@@ -138,7 +138,7 @@ class StockItemWrite(BaseModel):
 
 class CategoryWrite(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    emoji: str = Field(default="🛍", min_length=1, max_length=16)
+    emoji: str = Field(default="🛍", min_length=1, max_length=34)
 
     @field_validator("name")
     @classmethod

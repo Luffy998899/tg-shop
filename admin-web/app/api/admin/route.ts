@@ -63,7 +63,7 @@ async function proxyAdminRequest(request: NextRequest) {
   }
   if (resource === "orders") {
     const params = new URLSearchParams();
-    for (const key of ["limit", "offset", "search", "status", "pending"]) {
+    for (const key of ["limit", "offset", "search", "status", "pending", "customer_id"]) {
       const value = request.nextUrl.searchParams.get(key);
       if (value) params.set(key, value);
     }
@@ -78,7 +78,7 @@ async function proxyAdminRequest(request: NextRequest) {
   if (resource === "customers" || resource === "wallet-transactions") {
     const key = resource === "customers" ? "customers" : "walletTransactions";
     const params = new URLSearchParams();
-    for (const name of ["limit", "offset", "search"]) {
+    for (const name of ["limit", "offset", "search", "sort", "activity", "status", "kind"]) {
       const value = request.nextUrl.searchParams.get(name);
       if (value) params.set(name, value);
     }
@@ -87,6 +87,8 @@ async function proxyAdminRequest(request: NextRequest) {
       const id = request.nextUrl.searchParams.get("id")!;
       if (!/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: "Invalid customer id." }, { status: 400 });
       path = `${paths.customers}/${id}`;
+      if (request.nextUrl.searchParams.get("action") === "activity") path += `/activity?${params.toString()}`;
+      else if (request.nextUrl.searchParams.get("include_history") === "false") path += "?include_history=false";
     }
     if (resource === "customers" && request.method === "POST") {
       const id = request.nextUrl.searchParams.get("id") ?? "";
@@ -110,6 +112,23 @@ async function proxyAdminRequest(request: NextRequest) {
     if (resource === "reports") path += `?days=${encodeURIComponent(request.nextUrl.searchParams.get("days") ?? "30")}`;
     if (resource === "search") path += `?q=${encodeURIComponent(request.nextUrl.searchParams.get("q") ?? "")}`;
     if (resource === "replacements" && request.nextUrl.searchParams.get("status")) path += `?status=${encodeURIComponent(request.nextUrl.searchParams.get("status")!)}`;
+    if (resource === "coupons") {
+      const action = request.nextUrl.searchParams.get("action");
+      if (id && (action === "customers" || action === "redemptions")) {
+        path += `/${action}`;
+        const claimId = request.nextUrl.searchParams.get("claim_id");
+        if (action === "customers" && claimId) {
+          if (!/^[0-9a-f-]{36}$/i.test(claimId)) return NextResponse.json({ error: "Invalid coupon customer id." }, { status: 400 });
+          path += `/${claimId}`;
+        }
+      }
+      const params = new URLSearchParams();
+      for (const name of ["search", "include_archived", "limit", "offset"]) {
+        const value = request.nextUrl.searchParams.get(name);
+        if (value) params.set(name, value);
+      }
+      if (params.size) path += `?${params}`;
+    }
     if (resource === "broadcasts" && request.nextUrl.searchParams.get("action") === "audience") {
       const tierId = request.nextUrl.searchParams.get("tier_id");
       path += `/audience${tierId ? `?tier_id=${encodeURIComponent(tierId)}` : ""}`;
@@ -191,7 +210,7 @@ async function proxyAdminRequest(request: NextRequest) {
             (resource === "orders" && request.nextUrl.searchParams.get("action") === "deliver") || resource === "customers" || resource === "deposit-sweep-all" || resource === "deposit-bnb-recoveries")) &&
           !(request.method === "PATCH" && ["orders", "coupons", "replacements", "admins", "categories", "stock"].includes(resource ?? "")) &&
           !(request.method === "PUT" && ["tiers", "roles"].includes(resource ?? "")) &&
-          !(request.method === "DELETE" && ["catalog", "categories", "stock"].includes(resource ?? "")))) {
+          !(request.method === "DELETE" && ["catalog", "categories", "stock", "coupons"].includes(resource ?? "")))) {
       return NextResponse.json({ error: "Unsupported admin operation." }, { status: 405 });
     }
     const upstream = await fetch(new URL(path, apiBase), {

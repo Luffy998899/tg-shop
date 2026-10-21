@@ -62,6 +62,8 @@ class User(Base, IDMixin, TimestampMixin):
     referred_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
     referral_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     referral_credits: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0"), nullable=False)
+    channel_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_channel: Mapped[str | None] = mapped_column(String(128))
     wallet: Mapped[Wallet | None] = relationship(back_populates="user", uselist=False)
 
 
@@ -257,7 +259,28 @@ class Coupon(Base, IDMixin, TimestampMixin):
     uses: Mapped[int] = mapped_column(Integer, default=0)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    __table_args__ = (CheckConstraint("discount_percent >= 0 AND discount_percent <= 100", name="ck_coupon_percent"),)
+    product_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("products.id", ondelete="RESTRICT"), index=True)
+    discounted_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    uses_per_user: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    max_users: Mapped[int | None] = mapped_column(Integer)
+    min_quantity: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    __table_args__ = (
+        CheckConstraint("discount_percent >= 0 AND discount_percent <= 100", name="ck_coupon_percent"),
+        CheckConstraint("uses_per_user BETWEEN 1 AND 100 AND min_quantity BETWEEN 1 AND 100", name="ck_coupon_limits"),
+        CheckConstraint("max_users IS NULL OR max_users > 0", name="ck_coupon_users"),
+        CheckConstraint("discounted_price IS NULL OR (discounted_price >= 0 AND product_id IS NOT NULL)", name="ck_coupon_price"),
+    )
+
+
+class CouponClaim(Base, IDMixin, TimestampMixin):
+    __tablename__ = "coupon_claims"
+    coupon_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("coupons.id", ondelete="RESTRICT"), index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), index=True)
+    uses_limit: Mapped[int | None] = mapped_column(Integer)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    __table_args__ = (UniqueConstraint("coupon_id", "user_id", name="uq_coupon_claim_user"),
+                      CheckConstraint("uses_limit IS NULL OR uses_limit BETWEEN 0 AND 100", name="ck_coupon_claim_uses"))
 
 
 class CouponRedemption(Base, IDMixin):
@@ -265,7 +288,9 @@ class CouponRedemption(Base, IDMixin):
     coupon_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("coupons.id", ondelete="RESTRICT"))
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="RESTRICT"))
-    __table_args__ = (UniqueConstraint("coupon_id", "user_id"),)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    __table_args__ = (UniqueConstraint("coupon_id", "order_id", name="uq_coupon_redemption_order"),
+                      Index("ix_coupon_redemption_user", "coupon_id", "user_id"))
 
 
 class CustomerTier(Base, IDMixin, TimestampMixin):

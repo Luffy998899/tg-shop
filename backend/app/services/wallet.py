@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from uuid import UUID
 
 from sqlalchemy import select
@@ -37,9 +37,13 @@ async def post_wallet_transaction(
         if prior.wallet_id != wallet_id or prior.amount != amount or prior.kind != kind or prior.reference != reference:
             raise ValueError("idempotency key was already used for a different wallet operation")
         return prior
-    new_balance = wallet.balance + amount
+    with localcontext() as context:
+        context.prec = 60
+        new_balance = wallet.balance + amount
     if new_balance < 0:
         raise InsufficientBalance("wallet balance is insufficient")
+    if new_balance > Decimal("999999999999.999999999999999999"):
+        raise ValueError("wallet balance exceeds the supported limit")
     wallet.balance = new_balance
     wallet.version += 1
     entry = WalletTransaction(

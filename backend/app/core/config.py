@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     bot_custom_emoji_ids: str = "{}"
     telegram_owner_id: int = 0
+    required_channel_username: str = "@e_bundle_tools_Shopee"
     support_username: str = "nova_support"
     admin_web_url: str = "http://localhost:3000"
     admin_api_token: str = ""

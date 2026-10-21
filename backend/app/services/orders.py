@@ -1,5 +1,4 @@
 from decimal import Decimal, ROUND_HALF_UP
-from datetime import UTC, datetime
 from secrets import choice
 from string import ascii_uppercase, digits
 from uuid import UUID
@@ -8,12 +7,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.entities import (
-    Coupon, CouponRedemption, DeliveryMode, InventoryItem, InventoryStatus, Order, OrderEvent, OrderItem,
+    CouponRedemption, DeliveryMode, InventoryItem, InventoryStatus, Order, OrderEvent, OrderItem,
     OrderStatus, Product, ProductBulkPrice, User, Wallet,
 )
 from app.services.wallet import post_wallet_transaction
 from app.services.inventory import decrypt_inventory, encrypt_inventory
 from app.services.tiers import refresh_customer_tier, tier_discount_percent
+from app.services.coupons import validate_coupon
 
 
 def _order_code() -> str:
@@ -29,9 +29,25 @@ async def quote_unit_price(session: AsyncSession, product: Product, quantity: in
     return prices[0].unit_price if prices else product.price
 
 
+async def quote_purchase(session: AsyncSession, user_id: UUID, product: Product, quantity: int,
+                         coupon_code: str | None = None, *, claim_slot: bool = False) -> dict:
+    if not 1 <= quantity <= 100 or not product.is_active:
+        raise ValueError("The product or quantity is no longer available.")
+    unit_price = await quote_unit_price(session, product, quantity)
+    subtotal = unit_price * quantity
+    tier_percent = await tier_discount_percent(session, user_id)
+    discount = (subtotal * tier_percent / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total = max(Decimal("0.00"), subtotal - discount)
+    coupon = None
+    if coupon_code:
+        coupon, total = await validate_coupon(session, code=coupon_code, user_id=user_id, product=product,
+            quantity=quantity, subtotal=subtotal, tier_total=total, claim_slot=claim_slot)
+    return {"unit_price": unit_price, "subtotal": subtotal, "discount": subtotal - total, "total": total, "coupon": coupon}
+
+
 async def purchase_product(
     session: AsyncSession, user_id: UUID, product_id: UUID, quantity: int,
-    coupon_code: str | None = None,
+    coupon_code: str | None = None, *, expected_total: Decimal | None = None,
 ) -> tuple[Order, list[str]]:
     if quantity < 1 or quantity > 100:
         raise ValueError("quantity must be between 1 and 100")
@@ -42,27 +58,10 @@ async def purchase_product(
     wallet = await session.scalar(select(Wallet).where(Wallet.user_id == user_id).with_for_update())
     if not product or not user or not wallet:
         raise ValueError("product, customer, or wallet not found")
-    unit_price = await quote_unit_price(session, product, quantity)
-    subtotal = unit_price * quantity
-    discount_percent = await tier_discount_percent(session, user.id)
-    discount = (subtotal * discount_percent / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    coupon = None
-    if coupon_code:
-        coupon = await session.scalar(select(Coupon).where(Coupon.code == coupon_code.strip().upper()).with_for_update())
-        if (not coupon or not coupon.is_active or
-            (coupon.expires_at is not None and coupon.expires_at <= datetime.now(UTC)) or
-            (coupon.max_uses is not None and coupon.uses >= coupon.max_uses)):
-            raise ValueError("coupon is invalid, expired, or has reached its usage limit")
-        redeemed = await session.scalar(select(CouponRedemption.id).where(
-            CouponRedemption.coupon_id == coupon.id, CouponRedemption.user_id == user.id))
-        if redeemed:
-            raise ValueError("coupon has already been used")
-        remaining = subtotal - discount
-        coupon_discount = (remaining * coupon.discount_percent / Decimal("100")).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP)
-        discount += coupon_discount
-        coupon.uses += 1
-    total = max(Decimal("0.00"), subtotal - discount)
+    quote = await quote_purchase(session, user.id, product, quantity, coupon_code, claim_slot=True)
+    unit_price, subtotal, discount, total, coupon = (quote[key] for key in ("unit_price", "subtotal", "discount", "total", "coupon"))
+    if expected_total is not None and total != expected_total:
+        raise ValueError("The checkout price has changed. Open the product and review checkout again.")
     order = Order(public_code=_order_code(), user_id=user.id,
                   status=OrderStatus.PAID_AWAITING_ADMIN, subtotal=subtotal,
                   discount_total=discount, total=total, currency=product.currency, items=[])
@@ -86,6 +85,7 @@ async def purchase_product(
         order.delivery_content = encrypt_inventory("\n".join(delivered))
         order.status = OrderStatus.FULFILLED
     if coupon:
+        coupon.uses += 1
         session.add(CouponRedemption(coupon_id=coupon.id, user_id=user.id, order_id=order.id))
     if total > 0:
         await post_wallet_transaction(

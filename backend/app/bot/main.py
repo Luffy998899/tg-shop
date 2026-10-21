@@ -16,7 +16,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.filters.command import CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.types import BufferedInputFile, BotCommand, CallbackQuery, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup, KeyboardButton
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
@@ -24,8 +24,10 @@ from sqlalchemy.orm import selectinload
 from app.core.config import get_settings
 from app.core.bot_ui import load_bot_ui
 from app.core.db import SessionLocal
-from app.models.entities import Admin, AdminRole, AuditLog, Broadcast, BroadcastDelivery, Category, DeliveryMode, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, Setting, User, Wallet
-from app.services.orders import purchase_product
+from app.models.entities import Admin, AdminRole, AuditLog, Broadcast, BroadcastDelivery, Category, DeliveryMode, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, Setting, User, Wallet, WalletTransaction
+from app.services.orders import purchase_product, quote_purchase
+from app.services.customers import find_credit_customer, sync_customer_identity
+from app.bot.membership import CustomerAccessMiddleware, channel_username
 from app.services.telegram_orders import delivered_order_message
 from app.services.payments.invoices import create_bep20_invoice, format_payment_amount
 from app.services.payments.addresses import get_or_create_bsc_deposit_address, register_bsc_webhook_address
@@ -34,7 +36,9 @@ from app.services.catalog import custom_emoji_markup, format_warranty, product_a
 from app.services.wallet import post_wallet_transaction
 
 logging.basicConfig(level=logging.INFO)
-dp = Dispatcher(storage=MemoryStorage())
+dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
+dp.message.outer_middleware(CustomerAccessMiddleware())
+dp.callback_query.outer_middleware(CustomerAccessMiddleware())
 invoice_timer_tasks: set[asyncio.Task] = set()
 REFERRAL_REWARD = Decimal("0.20")
 REFERRAL_CAP = Decimal("3.00")
@@ -94,6 +98,12 @@ class DepositAmount(StatesGroup):
 
 class ProductQuantity(StatesGroup):
     waiting_custom = State()
+
+
+class ProductCheckout(StatesGroup):
+    coupon_choice = State()
+    coupon_code = State()
+    review = State()
 
 
 class ProductCreate(StatesGroup):
@@ -345,21 +355,34 @@ async def _resume_invoice_timers(bot: Bot) -> None:
 
 @dp.message(CommandStart())
 async def start(message: Message, command: CommandObject) -> None:
-    name = message.from_user.first_name if message.from_user else "there"
-    if message.from_user:
+    await _open_start(message, message.from_user, command.args or "")
+
+
+@dp.callback_query(F.data == "membership:verify")
+async def verify_membership(query: CallbackQuery, state: FSMContext) -> None:
+    # CustomerAccessMiddleware has checked live membership for this update.
+    data = await state.get_data()
+    await state.clear()
+    await _open_start(query.message, query.from_user, data.get("pending_start_args", ""), verified=True)
+    await query.answer("Membership verified. Welcome!")
+
+
+async def _open_start(message: Message, sender, start_args: str, *, verified: bool = False) -> None:
+    name = sender.first_name if sender else "there"
+    if sender:
         referral_telegram_id = None
-        args = command.args or ""
+        args = start_args or ""
         if args.startswith("ref_") and args[4:].isdigit():
             referral_telegram_id = int(args[4:])
         async with SessionLocal() as session, session.begin():
-            user = await session.scalar(select(User).where(User.telegram_id == message.from_user.id).with_for_update())
+            user = await session.scalar(select(User).where(User.telegram_id == sender.id).with_for_update())
             if not user:
-                user = User(telegram_id=message.from_user.id, username=message.from_user.username,
-                            first_name=message.from_user.first_name or "Customer")
+                user = User(telegram_id=sender.id, username=sender.username,
+                            first_name=sender.first_name or "Customer")
                 session.add(user)
                 await session.flush()
                 session.add(Wallet(user_id=user.id))
-                if referral_telegram_id and referral_telegram_id != message.from_user.id:
+                if referral_telegram_id and referral_telegram_id != sender.id:
                     referrer = await session.scalar(select(User).where(
                         User.telegram_id == referral_telegram_id).with_for_update())
                     if referrer and referrer.referral_count < REFERRAL_LIMIT and referrer.referral_credits < REFERRAL_CAP:
@@ -378,8 +401,13 @@ async def start(message: Message, command: CommandObject) -> None:
                                 idempotency_key=f"referral:{referrer.id}:{referrer.referral_count}",
                             )
                             referrer.referral_credits += reward
-            elif not await session.scalar(select(Wallet.id).where(Wallet.user_id == user.id)):
-                session.add(Wallet(user_id=user.id))
+            else:
+                await sync_customer_identity(session, sender)
+                if not await session.scalar(select(Wallet.id).where(Wallet.user_id == user.id)):
+                    session.add(Wallet(user_id=user.id))
+            if verified:
+                user.channel_verified_at = datetime.now(UTC)
+                user.verified_channel = channel_username()
     async with SessionLocal() as session:
         ui = await load_bot_ui(session)
     await _call_with_custom_emoji_fallback(
@@ -693,7 +721,7 @@ async def help_command(message: Message) -> None:
             if "*" in permissions or "orders:deliver" in permissions:
                 text += "\n/deliver ORDER_CODE delivery text · Deliver an order"
             if "*" in permissions or "wallet:adjust" in permissions:
-                text += "\n/credit @username amount [reason] · Credit a wallet"
+                text += "\n/credit @username-or-TELEGRAM_ID amount [reason] · Credit a wallet"
             if "*" in permissions or "products:manage" in permissions:
                 text += "\n/products · Manage products and stock\n/product_add · Create a product"
     await message.answer(text + "\n\nSupport: @" + get_settings().support_username)
@@ -922,7 +950,7 @@ async def custom_quantity_start(query: CallbackQuery, state: FSMContext) -> None
     await query.answer()
 
 
-@dp.message(ProductQuantity.waiting_custom)
+@dp.message(ProductQuantity.waiting_custom, F.text, ~F.text.startswith("/"))
 async def custom_quantity_input(message: Message, state: FSMContext) -> None:
     raw = (message.text or "").strip()
     if not raw.isdecimal() or not 1 <= int(raw) <= 100:
@@ -940,7 +968,6 @@ async def custom_quantity_input(message: Message, state: FSMContext) -> None:
         product = await session.scalar(select(Product).where(Product.id == product_uuid).options(selectinload(Product.bulk_prices)))
         stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(
             InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.AVAILABLE))
-        ui = await load_bot_ui(session)
     if not product or not product.is_active:
         await state.clear()
         await message.answer("This product is no longer available.")
@@ -948,28 +975,15 @@ async def custom_quantity_input(message: Message, state: FSMContext) -> None:
     if product.delivery_mode.value == "AUTO" and quantity > (stock or 0):
         await message.answer(f"Only {stock or 0} are in stock. Enter a quantity from 1 to {min(stock or 0, 100)}, or /cancel.")
         return
-    unit_price = await quote_unit_price_from_product(product, quantity)
-    await state.clear()
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [icon_button("Review checkout", "buy", callback_data=f"buy:{product.id}:{quantity}", style="success",
-                     emoji_id=menu_icon_id(ui, "shop"), fallback_emoji=menu_icon_emoji(ui, "shop"))],
-        [icon_button("⌂ Home", "home", callback_data="home")],
-    ])
-    await message.answer(f"<b>{escape(product.name)} × {quantity}</b>\nUnit price: ${unit_price:.2f}\nTotal: ${unit_price * quantity:.2f}",
-                         reply_markup=keyboard, parse_mode="HTML")
-
-
-async def quote_unit_price_from_product(product: Product, quantity: int) -> Decimal:
-    tiers = [tier for tier in product.bulk_prices if tier.min_quantity <= quantity]
-    return max(tiers, key=lambda tier: tier.min_quantity).unit_price if tiers else product.price
+    await _ask_coupon(message, state, str(product.id), quantity)
 
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy_callback(query: CallbackQuery, state: FSMContext) -> None:
     if not query.from_user:
         return
-    _, product_id, quantity = query.data.split(":")
     try:
+        _, product_id, quantity = query.data.split(":")
         product_uuid = UUID(product_id)
         qty = int(quantity)
         async with SessionLocal() as session:
@@ -977,8 +991,6 @@ async def buy_callback(query: CallbackQuery, state: FSMContext) -> None:
             if not user:
                 raise ValueError("Please send /start first.")
             product = await session.scalar(select(Product).where(Product.id == product_uuid).options(selectinload(Product.bulk_prices)))
-            wallet = await session.scalar(select(Wallet).where(Wallet.user_id == user.id))
-            ui = await load_bot_ui(session)
             stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(
                 InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.AVAILABLE))
         if not product or not product.is_active:
@@ -991,29 +1003,97 @@ async def buy_callback(query: CallbackQuery, state: FSMContext) -> None:
     except ValueError as exc:
         await query.answer(str(exc), show_alert=True)
         return
-    unit_price = await quote_unit_price_from_product(product, qty)
-    total = unit_price * qty
-    balance = wallet.balance if wallet else Decimal("0.00")
-    choices = []
-    if balance >= total:
-        choices.append([icon_button(f"Pay from wallet · ${total:.2f}", "wallet", callback_data=f"checkout:wallet:{product.id}:{qty}", style="success", emoji_id=menu_icon_id(ui, "wallet"), fallback_emoji=menu_icon_emoji(ui, "wallet"))])
-    else:
-        shortfall = total - balance
-        choices.append([InlineKeyboardButton(
-            text=f"Wallet ${format_wallet_balance(balance)} · ${format_wallet_balance(shortfall)} short",
-            callback_data=f"wallet:short:{format_wallet_balance(shortfall)}",
-        )])
-        choices.append([icon_button("Deposit funds", "wallet", callback_data="wallet:funds", style="primary",
-                                    emoji_id=menu_icon_id(ui, "wallet"),
-                                    fallback_emoji=menu_icon_emoji(ui, "wallet"))])
-    choices.append([icon_button("‹ Back to product", "back", callback_data=f"product:{product.id}:a"), icon_button("⌂ Home", "home", callback_data="home")])
-    await _edit_if_changed(query.message, f"<b>Checkout</b>\n\n{escape(product.name)} × {qty}\nTotal: <b>${total:.2f}</b>\nWallet balance: ${format_wallet_balance(balance)}\n\n{'Pay with your wallet:' if balance >= total else 'Add funds to your wallet to complete this purchase:'}",
-                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=choices), parse_mode="HTML")
-    await state.clear()
+    await _ask_coupon(query.message, state, str(product.id), qty, edit=True)
     await query.answer()
 
 
-async def _finish_purchase(query: CallbackQuery, product_id: str, quantity: int) -> None:
+async def _ask_coupon(message: Message, state: FSMContext, product_id: str, quantity: int, *, edit: bool = False):
+    await state.clear()
+    token = uuid4().hex[:16]
+    await state.update_data(product_id=product_id, quantity=quantity, checkout_token=token)
+    await state.set_state(ProductCheckout.coupon_choice)
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Yes, I have a coupon", callback_data=f"coupon:yes:{token}"),
+         InlineKeyboardButton(text="No, continue", callback_data=f"coupon:no:{token}")],
+        [InlineKeyboardButton(text="Cancel", callback_data="home")],
+    ])
+    text = "Do you have a coupon code?"
+    if edit:
+        await _edit_if_changed(message, text, reply_markup=markup)
+    else:
+        await message.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("coupon:"))
+async def coupon_choice(query: CallbackQuery, state: FSMContext):
+    parts = query.data.split(":")
+    data = await state.get_data()
+    if len(parts) != 3 or parts[2] != data.get("checkout_token") or await state.get_state() not in {ProductCheckout.coupon_choice.state, ProductCheckout.coupon_code.state}:
+        await query.answer("This checkout has expired. Choose the product again.", show_alert=True)
+        return
+    if parts[1] == "yes":
+        await state.set_state(ProductCheckout.coupon_code)
+        await _edit_if_changed(query.message, "Enter your coupon code, or send /cancel.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Continue without a coupon", callback_data=f"coupon:no:{parts[2]}")]]))
+    elif parts[1] == "no":
+        await _show_checkout(query.message, query.from_user.id, state, edit=True)
+    await query.answer()
+
+
+@dp.message(ProductCheckout.coupon_code, F.text, ~F.text.startswith("/"))
+async def coupon_code_input(message: Message, state: FSMContext):
+    code = (message.text or "").strip().upper()
+    if not 2 <= len(code) <= 48:
+        await message.answer("Enter a coupon code of 2–48 characters, or send /cancel.")
+        return
+    await _show_checkout(message, message.from_user.id, state, coupon_code=code)
+
+
+async def _show_checkout(message: Message, telegram_id: int, state: FSMContext, *, coupon_code: str | None = None, edit: bool = False):
+    data = await state.get_data()
+    try:
+        product_id, qty = UUID(data.get("product_id", "")), int(data.get("quantity", 0))
+        async with SessionLocal() as session, session.begin():
+            user = await session.scalar(select(User).where(User.telegram_id == telegram_id).with_for_update())
+            product = await session.scalar(select(Product).where(Product.id == product_id))
+            if not user or not product:
+                raise ValueError("Please open the product again from the shop.")
+            stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(InventoryItem.product_id == product_id, InventoryItem.status == InventoryStatus.AVAILABLE))
+            if product.delivery_mode == DeliveryMode.AUTO and qty > (stock or 0):
+                raise ValueError(f"Only {stock or 0} items are currently in stock.")
+            quote = await quote_purchase(session, user.id, product, qty, coupon_code, claim_slot=bool(coupon_code))
+            wallet = await session.scalar(select(Wallet).where(Wallet.user_id == user.id))
+            balance = wallet.balance if wallet else Decimal("0")
+            name, total, subtotal = product.name, quote["total"], quote["subtotal"]
+    except (ValueError, TypeError) as exc:
+        token = data.get("checkout_token", "")
+        await message.answer(str(exc), reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Continue without coupon", callback_data=f"coupon:no:{token}")],
+            [InlineKeyboardButton(text="Home", callback_data="home")],
+        ]))
+        return False
+    token = uuid4().hex[:16]
+    await state.update_data(coupon_code=coupon_code, quoted_total=str(total), checkout_token=token)
+    await state.set_state(ProductCheckout.review)
+    choices = []
+    if balance >= total:
+        choices.append([InlineKeyboardButton(text=f"Pay from wallet · ${total:.2f}", callback_data=f"checkout:pay:{token}")])
+    else:
+        choices.append([InlineKeyboardButton(text="Deposit funds", callback_data="wallet:funds")])
+    choices.append([InlineKeyboardButton(text="Change quantity / coupon", callback_data=f"quantity:{product_id}"), InlineKeyboardButton(text="Home", callback_data="home")])
+    text = (f"<b>Checkout</b>\n\n{escape(name)} × {qty}\nSubtotal: ${subtotal:.2f}\n"
+            + (f"Coupon: {escape(coupon_code)}\nSavings: ${quote['discount']:.2f}\n" if coupon_code else f"Savings: ${quote['discount']:.2f}\n")
+            + f"Total: <b>${total:.2f}</b>\nWallet balance: ${format_wallet_balance(balance)}"
+            + ("" if balance >= total else "\n\nAdd funds, then open the product to review checkout again."))
+    markup = InlineKeyboardMarkup(inline_keyboard=choices)
+    if edit:
+        await _edit_if_changed(message, text, reply_markup=markup, parse_mode="HTML")
+    else:
+        await message.answer(text, reply_markup=markup, parse_mode="HTML")
+    return True
+
+
+async def _finish_purchase(query: CallbackQuery, product_id: str, quantity: int, *, coupon_code: str | None = None, expected_total: Decimal | None = None, state: FSMContext | None = None) -> bool:
     try:
         async with SessionLocal() as session, session.begin():
             user = await session.scalar(select(User).where(User.telegram_id == query.from_user.id))
@@ -1022,7 +1102,7 @@ async def _finish_purchase(query: CallbackQuery, product_id: str, quantity: int)
             if not await session.scalar(select(Wallet.id).where(Wallet.user_id == user.id)):
                 session.add(Wallet(user_id=user.id))
                 await session.flush()
-            order, delivered = await purchase_product(session, user.id, UUID(product_id), quantity)
+            order, delivered = await purchase_product(session, user.id, UUID(product_id), quantity, coupon_code, expected_total=expected_total)
             name = order.items[0].product_name if order.items else "Product"
             product = await session.get(Product, UUID(product_id))
             code, status, total, created_at = order.public_code, order.status.value, order.total, order.created_at
@@ -1031,7 +1111,11 @@ async def _finish_purchase(query: CallbackQuery, product_id: str, quantity: int)
             admin_ids = (await session.scalars(select(Admin.telegram_id).where(Admin.is_active.is_(True)))).all() if status == "PAID_AWAITING_ADMIN" else []
     except ValueError as exc:
         await query.answer(str(exc), show_alert=True)
-        return
+        return False
+    # Consume the checkout before Telegram delivery: a failed edit must not allow
+    # the same payment button to create another paid order.
+    if state:
+        await state.clear()
     if delivered:
         receipt = delivered_order_message(code=code, product_name=name, quantity=quantity, amount=total,
                                           created_at=created_at, delivered_content="\n".join(delivered),
@@ -1050,12 +1134,21 @@ async def _finish_purchase(query: CallbackQuery, product_id: str, quantity: int)
             except Exception as exc:
                 logging.warning("Could not notify admin %s (%s)", admin_id, type(exc).__name__)
     await query.answer("Purchase complete")
+    return True
+
+
+@dp.callback_query(F.data.startswith("checkout:pay:"))
+async def checkout_pay(query: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if await state.get_state() != ProductCheckout.review.state or query.data.split(":")[-1] != data.get("checkout_token"):
+        await query.answer("This checkout has expired. Choose the product again.", show_alert=True)
+        return
+    await _finish_purchase(query, data["product_id"], data["quantity"], coupon_code=data.get("coupon_code"), expected_total=Decimal(data["quoted_total"]), state=state)
 
 
 @dp.callback_query(F.data.startswith("checkout:wallet:"))
 async def checkout_wallet(query: CallbackQuery) -> None:
-    _, _, product_id, quantity = query.data.split(":")
-    await _finish_purchase(query, product_id, int(quantity))
+    await query.answer("Please reopen this product to review its latest price and coupon options.", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("checkout:usdt:"))
@@ -1090,7 +1183,7 @@ async def admin_pending(message: Message) -> None:
         if not orders:
             lines.append("No pending deliveries.")
     if can_credit:
-        lines.append("\n/credit @username amount [reason] · Admin-only wallet credit")
+        lines.append("\n/credit @username-or-TELEGRAM_ID amount [reason] · Admin-only wallet credit")
     if can_manage_products:
         lines.append("\n/products · List and manage products\n/product_add · Create a product")
     if not can_deliver and not can_credit and not can_manage_products:
@@ -1125,7 +1218,7 @@ async def cancel_admin_flow(message: Message, state: FSMContext) -> None:
     current_state = await state.get_state()
     if current_state:
         await state.clear()
-        await message.answer("Custom quantity canceled. Open the product again to choose a quantity." if current_state == ProductQuantity.waiting_custom.state else "Admin action cancelled.")
+        await message.answer("Checkout canceled. Open the product again to choose a quantity." if current_state in {ProductQuantity.waiting_custom.state, ProductCheckout.coupon_choice.state, ProductCheckout.coupon_code.state, ProductCheckout.review.state} else "Admin action cancelled.")
     else:
         await message.answer("There is no active action to cancel.")
 
@@ -1682,7 +1775,7 @@ async def product_admin_stock_delete(query: CallbackQuery) -> None:
 
 @dp.message(Command("credit"))
 async def admin_credit_wallet(message: Message) -> None:
-    """Hidden owner/admin command: /credit @username amount [reason]."""
+    """Hidden owner/admin command: /credit @username-or-telegram-id amount [reason]."""
     if not message.from_user or not message.text:
         return
     async with SessionLocal() as session:
@@ -1693,13 +1786,13 @@ async def admin_credit_wallet(message: Message) -> None:
             return
     parts = message.text.split(maxsplit=3)
     if len(parts) < 3:
-        await message.answer("Usage: /credit @username amount [reason]")
+        await message.answer("Usage: /credit @username amount [reason] or /credit TELEGRAM_ID amount [reason]")
         return
-    username = parts[1].strip().removeprefix("@").lower()
+    target = parts[1].strip()
     reason = parts[3].strip() if len(parts) > 3 and parts[3].strip() else "Admin wallet credit"
     try:
         amount = Decimal(parts[2])
-        if not amount.is_finite() or amount <= 0 or amount >= Decimal("10000000000000000") or amount.as_tuple().exponent < -2 or len(reason) > 100:
+        if not amount.is_finite() or amount <= 0 or amount >= Decimal("1000000000000") or amount.as_tuple().exponent < -2 or len(reason) > 100:
             raise ValueError
         async with SessionLocal() as session, session.begin():
             admin = await session.scalar(select(Admin).where(
@@ -1707,24 +1800,35 @@ async def admin_credit_wallet(message: Message) -> None:
             role = await session.get(AdminRole, admin.role_id) if admin else None
             if not admin or not role or not ("*" in role.permissions or "wallet:adjust" in role.permissions):
                 raise PermissionError("Access denied.")
-            customer = await session.scalar(select(User).where(func.lower(User.username) == username).with_for_update())
-            if not customer:
-                raise LookupError(f"No customer found with username @{username}.")
+            customer = await find_credit_customer(session, target)
+            if not target.removeprefix("@").isdecimal():
+                # A stored handle may have been transferred to another Telegram user.
+                try:
+                    current = await message.bot.get_chat(customer.telegram_id)
+                except Exception as exc:
+                    logging.warning("Credit username verification unavailable (%s)", type(exc).__name__)
+                    raise LookupError("Could not verify that username. Use the customer's numeric Telegram ID instead.") from exc
+                if (current.username or "").lower() != target.removeprefix("@").lower():
+                    raise LookupError("That stored username is outdated. Use the customer's numeric Telegram ID, or ask them to send /start.")
             wallet = await session.scalar(select(Wallet).where(Wallet.user_id == customer.id).with_for_update())
             if not wallet:
                 wallet = Wallet(user_id=customer.id)
                 session.add(wallet)
                 await session.flush()
+            key = f"telegram-credit:{message.from_user.id}:{message.chat.id}:{message.message_id}"
+            prior = await session.scalar(select(WalletTransaction.id).where(WalletTransaction.idempotency_key == key))
             transaction = await post_wallet_transaction(
                 session, wallet.id, amount=amount, kind="ADMIN_CREDIT", reference=reason,
-                idempotency_key=f"admin-credit:{uuid4()}",
+                idempotency_key=key,
             )
-            session.add(AuditLog(admin_id=admin.id, action="wallet.credit_by_username", entity_type="customer",
+            if not prior:
+                session.add(AuditLog(admin_id=admin.id, action="wallet.credit_by_username", entity_type="customer",
                                  entity_id=str(customer.id), details={"username": customer.username,
-                                                                      "amount": str(amount), "reason": reason}))
+                                                                      "telegram_id": customer.telegram_id, "amount": str(amount), "reason": reason}))
             balance = transaction.balance_after
+            customer_label = f"@{customer.username}" if customer.username else f"Telegram {customer.telegram_id}"
     except (InvalidOperation, ValueError):
-        await message.answer("Enter a positive amount with up to 2 decimal places. Usage: /credit @username amount [reason]")
+        await message.answer("Enter a positive amount within the wallet limit, with up to 2 decimal places. Usage: /credit @username-or-TELEGRAM_ID amount [reason]")
         return
     except PermissionError:
         await message.answer("Access denied.")
@@ -1732,7 +1836,7 @@ async def admin_credit_wallet(message: Message) -> None:
     except LookupError as exc:
         await message.answer(str(exc))
         return
-    await message.answer(f"Credited ${amount:.2f} to @{username}. New balance: ${balance:.2f}.")
+    await message.answer(f"Credited ${amount:.2f} to {customer_label}. New balance: ${format_wallet_balance(balance)}.")
 
 
 @dp.message(Command("deliver"))
@@ -1784,7 +1888,8 @@ async def deliver_command(message: Message) -> None:
 
 
 @dp.callback_query(F.data == "home")
-async def home_callback(query: CallbackQuery) -> None:
+async def home_callback(query: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
     name = query.from_user.first_name if query.from_user else "there"
     async with SessionLocal() as session:
         ui = await load_bot_ui(session)

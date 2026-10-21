@@ -1,26 +1,28 @@
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import hmac
 import json
 from uuid import UUID, uuid4
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from pydantic import BaseModel, Field, field_validator, model_validator
-from sqlalchemy import cast, delete, func, or_, select, String, text, update
+from sqlalchemy import case, cast, delete, func, literal, Numeric, or_, select, String, text, union_all, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.db import get_session
 from app.core.config import get_settings
-from app.models.entities import Admin, AdminRole, AuditLog, BlockchainTransaction, Broadcast, BroadcastDelivery, Category, Coupon, CustomerTier, DeliveryMode, DepositAddress, DepositInvoice, DepositSweep, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, ProductBulkPrice, ReplacementRequest, Setting, User, Wallet, WalletTransaction
+from app.models.entities import Admin, AdminRole, AuditLog, BlockchainTransaction, Broadcast, BroadcastDelivery, Category, Coupon, CouponClaim, CouponRedemption, CustomerTier, DeliveryMode, DepositAddress, DepositInvoice, DepositSweep, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, ProductBulkPrice, ReplacementRequest, Setting, User, Wallet, WalletTransaction
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
 from app.services.catalog import product_added_notice, stock_added_notice
 from app.services.payments.alchemy import is_bsc_address_activity, verify_webhook_signature
 from app.services.orders import deliver_manual_order
 from app.services.payments.sweeper import queue_bnb_recovery
 from app.services.wallet import InsufficientBalance, post_wallet_transaction
+from app.services.customers import find_credit_customer
 from app.core.bot_ui import default_bot_ui, load_bot_ui
 
 router = APIRouter(prefix="/api/v1")
@@ -165,21 +167,25 @@ class DeliveryWrite(BaseModel):
 
 
 class WalletAdjustment(BaseModel):
-    amount: Decimal = Field(max_digits=16, decimal_places=2)
-    reason: str = Field(min_length=3, max_length=240)
+    amount: Decimal = Field(max_digits=14, decimal_places=2)
+    reason: str = Field(min_length=3, max_length=120)
+    mode: Literal["adjust", "set"] = "adjust"
+    expected_balance: Decimal | None = Field(default=None, ge=0, max_digits=30, decimal_places=18)
+    request_id: UUID | None = None
 
-    @field_validator("amount")
-    @classmethod
-    def nonzero_amount(cls, value: Decimal) -> Decimal:
-        if not value.is_finite() or value == 0:
+    @model_validator(mode="after")
+    def validate_amount(self):
+        if not self.amount.is_finite() or (self.mode == "adjust" and self.amount == 0):
             raise ValueError("Enter a non-zero adjustment")
-        return value
+        if self.mode == "set" and self.amount < 0:
+            raise ValueError("The target balance cannot be negative")
+        return self
 
     @field_validator("reason")
     @classmethod
     def clean_reason(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("A reason is required")
+        if len(value.strip()) < 3:
+            raise ValueError("A reason of at least 3 characters is required")
         return value.strip()
 
 
@@ -206,10 +212,32 @@ class WalletCreditByUsername(BaseModel):
 
 class CouponWrite(BaseModel):
     code: str = Field(min_length=2, max_length=48)
-    discount_percent: Decimal = Field(gt=0, le=100, max_digits=5, decimal_places=2)
-    max_uses: int | None = Field(default=None, ge=1)
+    discount_percent: Decimal = Field(default=Decimal("0"), ge=0, le=100, max_digits=5, decimal_places=2)
+    max_uses: int | None = Field(default=None, ge=1, le=2147483647)
+    product_id: UUID | None = None
+    discounted_price: Decimal | None = Field(default=None, ge=0, max_digits=16, decimal_places=2)
+    uses_per_user: int = Field(default=1, ge=1, le=100)
+    max_users: int | None = Field(default=None, ge=1, le=2147483647)
+    min_quantity: int = Field(default=1, ge=1, le=100)
     expires_at: datetime | None = None
     is_active: bool = True
+    is_archived: bool = False
+
+    @model_validator(mode="after")
+    def validate_pricing(self):
+        if self.product_id:
+            if self.discounted_price is None or self.discount_percent != 0:
+                raise ValueError("Product coupons require a discounted unit price and no percentage discount")
+        elif self.discounted_price is not None or self.discount_percent <= 0:
+            raise ValueError("Choose a product and discounted price, or a percentage discount")
+        if self.is_archived:
+            self.is_active = False
+        return self
+
+    @field_validator("expires_at")
+    @classmethod
+    def expiry_timezone(cls, value):
+        return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
 
     @field_validator("code")
     @classmethod
@@ -218,6 +246,11 @@ class CouponWrite(BaseModel):
         if not value.replace("_", "").replace("-", "").isalnum():
             raise ValueError("Coupon codes can use letters, numbers, hyphens, and underscores")
         return value
+
+
+class CouponClaimWrite(BaseModel):
+    uses_limit: int | None = Field(default=None, ge=0, le=100)
+    is_active: bool = True
 
 
 class TierWrite(BaseModel):
@@ -740,12 +773,35 @@ def _order_summary(order: Order, user: User, items: list[OrderItem]) -> dict:
     }
 
 
+def _search_pattern(value: str) -> str:
+    # Treat user input literally; SQL wildcards should not expand a username search.
+    term = value.strip().removeprefix("@")
+    return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _customer_search(value: str):
+    pattern = _search_pattern(value)
+    return or_(User.first_name.ilike(pattern, escape="\\"),
+               User.username.ilike(pattern, escape="\\"),
+               cast(User.telegram_id, String).ilike(pattern, escape="\\"), _uuid_match(User.id, value))
+
+
+def _uuid_match(column, value: str):
+    try:
+        return column == UUID(value.strip())
+    except ValueError:
+        return False
+
+
 @router.get("/admin/orders", dependencies=[Depends(require_admin_token)])
 async def admin_orders(status: str | None = None, search: str = Query(default="", max_length=120),
                        limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
-                       pending: bool = False, session: AsyncSession = Depends(get_session)):
+                       pending: bool = False, customer_id: UUID | None = None,
+                       session: AsyncSession = Depends(get_session)):
     query = select(Order, User).join(User, User.id == Order.user_id)
     filters = []
+    if customer_id:
+        filters.append(Order.user_id == customer_id)
     if pending:
         filters.append(Order.status == OrderStatus.PAID_AWAITING_ADMIN)
     elif status:
@@ -755,9 +811,10 @@ async def admin_orders(status: str | None = None, search: str = Query(default=""
             raise HTTPException(status_code=422, detail="Unknown order status") from exc
     term = search.strip()
     if term:
-        filters.append(or_(Order.public_code.ilike(f"%{term}%"), User.first_name.ilike(f"%{term}%"),
-                           User.username.ilike(f"%{term}%"), cast(User.telegram_id, String).ilike(f"%{term}%"),
-                           Order.id.in_(select(OrderItem.order_id).where(OrderItem.product_name.ilike(f"%{term}%")))))
+        pattern = _search_pattern(term)
+        filters.append(or_(Order.public_code.ilike(pattern, escape="\\"),
+                           _uuid_match(Order.id, term), _customer_search(term),
+                           Order.id.in_(select(OrderItem.order_id).where(OrderItem.product_name.ilike(pattern, escape="\\")))))
     if filters:
         query = query.where(*filters)
     total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
@@ -820,35 +877,117 @@ async def admin_deliver_order(order_id: UUID, payload: DeliveryWrite, session: A
 @router.get("/admin/customers", dependencies=[Depends(require_admin_token)])
 async def admin_customers(search: str = Query(default="", max_length=120),
                           limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
+                          sort: Literal["newest", "most_transactions", "most_orders", "highest_spend", "highest_balance", "recent_activity"] = "newest",
+                          activity: Literal["all", "buyers", "no_orders", "with_transactions", "funded"] = "all",
+                          status: Literal["all", "active", "blocked"] = "all",
                           session: AsyncSession = Depends(get_session)):
-    query = select(User, Wallet, CustomerTier).outerjoin(Wallet, Wallet.user_id == User.id).outerjoin(CustomerTier, CustomerTier.id == User.tier_id)
-    term = search.strip()
-    if term:
-        query = query.where(or_(User.first_name.ilike(f"%{term}%"), User.username.ilike(f"%{term}%"),
-                                cast(User.telegram_id, String).ilike(f"%{term}%")))
+    orders = select(Order.user_id, func.count().label("count"), func.max(Order.created_at).label("last_at")).group_by(Order.user_id).subquery()
+    transactions = select(WalletTransaction.wallet_id, func.count().label("count"), func.max(WalletTransaction.created_at).label("last_at")).group_by(WalletTransaction.wallet_id).subquery()
+    order_count = func.coalesce(orders.c.count, 0)
+    transaction_count = func.coalesce(transactions.c.count, 0)
+    # CASE works on PostgreSQL and in the isolated SQLite test database.
+    last_order = func.coalesce(orders.c.last_at, User.created_at)
+    last_transaction = func.coalesce(transactions.c.last_at, User.created_at)
+    last_activity = case((last_order > last_transaction, last_order), else_=last_transaction)
+    query = (select(User, Wallet, CustomerTier, order_count, transaction_count, last_activity)
+             .outerjoin(Wallet, Wallet.user_id == User.id).outerjoin(CustomerTier, CustomerTier.id == User.tier_id)
+             .outerjoin(orders, orders.c.user_id == User.id).outerjoin(transactions, transactions.c.wallet_id == Wallet.id))
+    if search.strip():
+        pattern = _search_pattern(search)
+        query = query.where(or_(_customer_search(search), User.id.in_(
+            select(Order.user_id).where(or_(Order.public_code.ilike(pattern, escape="\\"), _uuid_match(Order.id, search))))))
+    if status != "all":
+        query = query.where(User.is_blocked == (status == "blocked"))
+    activity_filters = {"buyers": order_count > 0, "no_orders": order_count == 0,
+                        "with_transactions": transaction_count > 0, "funded": Wallet.balance > 0}
+    if activity != "all":
+        query = query.where(activity_filters[activity])
     count = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
-    rows = (await session.execute(query.order_by(User.created_at.desc()).offset(offset).limit(limit))).all()
+    sorts = {"newest": User.created_at, "most_transactions": transaction_count, "most_orders": order_count,
+             "highest_spend": User.lifetime_spend, "highest_balance": func.coalesce(Wallet.balance, 0), "recent_activity": last_activity}
+    rows = (await session.execute(query.order_by(sorts[sort].desc(), User.id).offset(offset).limit(limit))).all()
     return {"items": [{"id": str(user.id), "telegram_id": user.telegram_id, "username": user.username,
                         "name": user.first_name, "lifetime_spend": str(user.lifetime_spend),
                         "balance": str(wallet.balance) if wallet else "0", "tier": tier.name if tier else "—",
-                        "created_at": user.created_at.isoformat()} for user, wallet, tier in rows],
+                        "is_blocked": user.is_blocked, "order_count": orders_total, "transaction_count": tx_total,
+                        "last_activity_at": last_at.isoformat(),
+                        "created_at": user.created_at.isoformat()} for user, wallet, tier, orders_total, tx_total, last_at in rows],
             "total": count, "limit": limit, "offset": offset}
 
 
 @router.get("/admin/customers/{customer_id}", dependencies=[Depends(require_admin_token)])
-async def admin_customer_detail(customer_id: UUID, session: AsyncSession = Depends(get_session)):
+async def admin_customer_detail(customer_id: UUID, session: AsyncSession = Depends(get_session), include_history: bool = True):
     user = await session.get(User, customer_id)
     if not user: raise HTTPException(status_code=404, detail="Customer not found")
     wallet = await session.scalar(select(Wallet).where(Wallet.user_id == user.id))
     tier = await session.get(CustomerTier, user.tier_id) if user.tier_id else None
-    order_rows = (await session.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(50))).all()
-    invoices = (await session.scalars(select(DepositInvoice).where(DepositInvoice.user_id == user.id).order_by(DepositInvoice.created_at.desc()).limit(50))).all()
-    ledger = (await session.scalars(select(WalletTransaction).where(WalletTransaction.wallet_id == wallet.id).order_by(WalletTransaction.created_at.desc()).limit(50))).all() if wallet else []
+    order_rows = (await session.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(50))).all() if include_history else []
+    invoices = (await session.scalars(select(DepositInvoice).where(DepositInvoice.user_id == user.id).order_by(DepositInvoice.created_at.desc()).limit(50))).all() if include_history else []
+    ledger = (await session.scalars(select(WalletTransaction).where(WalletTransaction.wallet_id == wallet.id).order_by(WalletTransaction.created_at.desc()).limit(50))).all() if wallet and include_history else []
+    order_count = await session.scalar(select(func.count()).select_from(Order).where(Order.user_id == user.id)) or 0
+    transaction_count = await session.scalar(select(func.count()).select_from(WalletTransaction).where(WalletTransaction.wallet_id == wallet.id)) if wallet else 0
     return {"id": str(user.id), "name": user.first_name, "username": user.username, "telegram_id": user.telegram_id, "created_at": user.created_at.isoformat(),
+            "is_blocked": user.is_blocked, "order_count": order_count, "transaction_count": transaction_count,
             "lifetime_spend": str(user.lifetime_spend), "tier": tier.name if tier else "—", "balance": str(wallet.balance) if wallet else "0",
             "orders": [{"id": str(row.id), "code": row.public_code, "status": row.status.value, "total": str(row.total), "created_at": row.created_at.isoformat()} for row in order_rows],
             "deposits": [{"id": str(row.id), "code": row.public_code, "status": row.status.value, "amount": str(row.credit_amount), "created_at": row.created_at.isoformat()} for row in invoices],
             "wallet_transactions": [{"id": str(row.id), "kind": row.kind, "amount": str(row.amount), "reference": row.reference, "created_at": row.created_at.isoformat()} for row in ledger]}
+
+
+@router.get("/admin/customers/{customer_id}/activity", dependencies=[Depends(require_admin_token)])
+async def admin_customer_activity(customer_id: UUID,
+                                  kind: Literal["orders", "wallet", "deposits", "audit"] = "orders",
+                                  search: str = Query(default="", max_length=120),
+                                  limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0),
+                                  session: AsyncSession = Depends(get_session)):
+    user = await session.get(User, customer_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    pattern = _search_pattern(search)
+    if kind == "orders":
+        query = select(Order).where(Order.user_id == customer_id)
+        if search.strip():
+            query = query.where(or_(Order.public_code.ilike(pattern, escape="\\"), _uuid_match(Order.id, search),
+                cast(Order.status, String).ilike(pattern, escape="\\"), Order.id.in_(select(OrderItem.order_id).where(OrderItem.product_name.ilike(pattern, escape="\\")))))
+        total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = (await session.scalars(query.order_by(Order.created_at.desc(), Order.id).offset(offset).limit(limit))).all()
+        ids = [row.id for row in rows]
+        items = (await session.scalars(select(OrderItem).where(OrderItem.order_id.in_(ids)).order_by(OrderItem.id))).all() if ids else []
+        data = [_order_summary(row, user, [item for item in items if item.order_id == row.id]) for row in rows]
+    elif kind == "wallet":
+        query = select(WalletTransaction).join(Wallet, Wallet.id == WalletTransaction.wallet_id).where(Wallet.user_id == customer_id)
+        if search.strip():
+            query = query.where(or_(WalletTransaction.kind.ilike(pattern, escape="\\"), WalletTransaction.reference.ilike(pattern, escape="\\"), _uuid_match(WalletTransaction.id, search)))
+        total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = (await session.scalars(query.order_by(WalletTransaction.created_at.desc(), WalletTransaction.id).offset(offset).limit(limit))).all()
+        data = [{"id": str(row.id), "kind": row.kind, "amount": str(row.amount), "balance_after": str(row.balance_after),
+                 "reference": row.reference, "created_at": row.created_at.isoformat()} for row in rows]
+    elif kind == "deposits":
+        # Personal-address deposits have no invoice. Include both payment paths exactly once.
+        invoices = select(DepositInvoice.id, DepositInvoice.public_code.label("reference"), cast(DepositInvoice.status, String).label("status"),
+                          cast(DepositInvoice.credit_amount, Numeric(30, 18)).label("amount"), DepositInvoice.created_at, literal("invoice").label("source")).where(DepositInvoice.user_id == customer_id)
+        transfers = select(BlockchainTransaction.id, BlockchainTransaction.tx_hash.label("reference"), BlockchainTransaction.credit_status.label("status"),
+                           BlockchainTransaction.amount, BlockchainTransaction.observed_at.label("created_at"), literal("transfer").label("source")).where(
+                               BlockchainTransaction.user_id == customer_id, BlockchainTransaction.invoice_id.is_(None))
+        deposits = union_all(invoices, transfers).subquery()
+        query = select(deposits)
+        if search.strip():
+            query = query.where(or_(deposits.c.reference.ilike(pattern, escape="\\"), deposits.c.status.ilike(pattern, escape="\\")))
+        total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = (await session.execute(query.order_by(deposits.c.created_at.desc(), deposits.c.id).offset(offset).limit(limit))).mappings().all()
+        data = [{**dict(row), "id": str(row["id"]), "amount": str(row["amount"]), "created_at": row["created_at"].isoformat()} for row in rows]
+    else:
+        query = select(AuditLog, Admin.telegram_id.label("admin_telegram_id")).outerjoin(Admin, Admin.id == AuditLog.admin_id).where(or_(
+            (AuditLog.entity_type == "customer") & (AuditLog.entity_id == str(customer_id)),
+            (AuditLog.entity_type == "order") & func.replace(AuditLog.entity_id, "-", "").in_(
+                select(func.replace(cast(Order.id, String), "-", "")).where(Order.user_id == customer_id))))
+        if search.strip():
+            query = query.where(or_(AuditLog.action.ilike(pattern, escape="\\"), cast(AuditLog.details, String).ilike(pattern, escape="\\")))
+        total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = (await session.execute(query.order_by(AuditLog.created_at.desc(), AuditLog.id).offset(offset).limit(limit))).all()
+        data = [{"id": str(row.id), "action": row.action, "entity_type": row.entity_type, "entity_id": row.entity_id,
+                 "admin_telegram_id": admin_id, "details": row.details, "created_at": row.created_at.isoformat()} for row, admin_id in rows]
+    return {"items": data, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/admin/wallet-transactions", dependencies=[Depends(require_admin_token)])
@@ -856,10 +995,9 @@ async def admin_wallet_transactions(search: str = Query(default="", max_length=1
                                     limit: int = Query(default=50, ge=1, le=200), offset: int = Query(default=0, ge=0),
                                     session: AsyncSession = Depends(get_session)):
     query = select(WalletTransaction, User).join(Wallet, Wallet.id == WalletTransaction.wallet_id).join(User, User.id == Wallet.user_id)
-    term = search.strip()
-    if term:
-        query = query.where(or_(WalletTransaction.reference.ilike(f"%{term}%"), WalletTransaction.kind.ilike(f"%{term}%"),
-                                User.username.ilike(f"%{term}%"), cast(User.telegram_id, String).ilike(f"%{term}%")))
+    if search.strip():
+        pattern = _search_pattern(search)
+        query = query.where(or_(WalletTransaction.reference.ilike(pattern, escape="\\"), WalletTransaction.kind.ilike(pattern, escape="\\"), _customer_search(search)))
     count = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
     rows = (await session.execute(query.order_by(WalletTransaction.created_at.desc()).offset(offset).limit(limit))).all()
     return {"items": [{"id": str(tx.id), "kind": tx.kind, "amount": str(tx.amount),
@@ -878,24 +1016,48 @@ async def admin_adjust_wallet(customer_id: UUID, payload: WalletAdjustment, sess
     wallet = await session.scalar(select(Wallet).where(Wallet.user_id == user.id).with_for_update())
     if not wallet:
         raise HTTPException(status_code=409, detail="Customer wallet does not exist")
+    key = f"admin-adjust:{customer_id}:{payload.request_id or uuid4()}"
+    prior = await session.scalar(select(WalletTransaction).where(WalletTransaction.idempotency_key == key))
+    if prior:
+        audit = await session.scalar(select(AuditLog).where(AuditLog.entity_type == "customer", AuditLog.entity_id == str(user.id),
+            AuditLog.action == "wallet.adjust", AuditLog.details["transaction_id"].as_string() == str(prior.id)))
+        if not audit or any(audit.details.get(name) != value for name, value in {
+            "mode": payload.mode, "requested_amount": str(payload.amount), "reason": payload.reason,
+            "expected_balance": str(payload.expected_balance) if payload.expected_balance is not None else None,
+        }.items()):
+            raise HTTPException(status_code=409, detail="This request ID was already used for a different adjustment")
+        return {"id": str(prior.id), "amount": format(prior.amount, ".18f"), "balance_after": format(prior.balance_after, ".18f")}
+    if payload.expected_balance is not None and wallet.balance != payload.expected_balance:
+        raise HTTPException(status_code=409, detail="The balance has changed. Refresh the customer and review the adjustment again")
+    before = wallet.balance
+    with localcontext() as context:
+        context.prec = 60
+        amount = payload.amount - before if payload.mode == "set" else payload.amount
+        if before + amount > Decimal("999999999999.999999999999999999"):
+            raise HTTPException(status_code=422, detail="The resulting balance exceeds the wallet limit")
+    if amount == 0:
+        raise HTTPException(status_code=409, detail="The wallet already has this balance")
     try:
-        tx = await post_wallet_transaction(session, wallet.id, amount=payload.amount, kind="ADMIN_ADJUSTMENT",
-                                           reference=payload.reason, idempotency_key=f"admin-adjust:{uuid4()}" )
+        tx = await post_wallet_transaction(session, wallet.id, amount=amount, kind="ADMIN_ADJUSTMENT",
+                                           reference=payload.reason, idempotency_key=key)
     except InsufficientBalance as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail="Adjustment would make the wallet balance negative") from exc
     session.add(AuditLog(admin_id=admin.id, action="wallet.adjust", entity_type="customer", entity_id=str(user.id),
-                         details={"amount": str(payload.amount), "reason": payload.reason}))
+                         details={"amount": str(tx.amount), "reason": payload.reason, "mode": payload.mode,
+                                  "requested_amount": str(payload.amount), "balance_before": str(before), "balance_after": str(tx.balance_after),
+                                  "transaction_id": str(tx.id), "expected_balance": str(payload.expected_balance) if payload.expected_balance is not None else None}))
     await session.commit()
-    return {"id": str(tx.id), "amount": str(tx.amount), "balance_after": str(tx.balance_after)}
+    return {"id": str(tx.id), "amount": format(tx.amount, ".18f"), "balance_after": format(tx.balance_after, ".18f")}
 
 
 @router.post("/admin/wallet-credit-by-username", dependencies=[Depends(require_admin_token)])
 async def admin_credit_wallet_by_username(payload: WalletCreditByUsername, session: AsyncSession = Depends(get_session)):
     admin = await _admin_identity(session)
-    user = await session.scalar(select(User).where(func.lower(User.username) == payload.username.lower()).with_for_update())
-    if not user:
-        raise HTTPException(status_code=404, detail="No Telegram customer found with that username")
+    try:
+        user = await find_credit_customer(session, payload.username)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     wallet = await session.scalar(select(Wallet).where(Wallet.user_id == user.id).with_for_update())
     if not wallet:
         wallet = Wallet(user_id=user.id)
@@ -910,51 +1072,134 @@ async def admin_credit_wallet_by_username(payload: WalletCreditByUsername, sessi
             "amount": str(tx.amount), "balance_after": str(tx.balance_after)}
 
 
-def _coupon_row(row: Coupon) -> dict:
+def _coupon_row(row: Coupon, product: Product | None = None, claimed_users: int = 0) -> dict:
     return {"id": str(row.id), "code": row.code, "discount_percent": str(row.discount_percent),
-            "max_uses": row.max_uses, "uses": row.uses,
+            "max_uses": row.max_uses, "uses": row.uses, "uses_per_user": row.uses_per_user,
+            "max_users": row.max_users, "claimed_users": claimed_users, "min_quantity": row.min_quantity,
+            "condition": "bulk" if row.min_quantity > 1 else "single",
+            "product_id": str(row.product_id) if row.product_id else None,
+            "product_name": product.name if product else None, "product_price": str(product.price) if product else None,
+            "discounted_price": str(row.discounted_price) if row.discounted_price is not None else None,
             "expires_at": row.expires_at.isoformat() if row.expires_at else None,
-            "is_active": row.is_active, "created_at": row.created_at.isoformat()}
+            "is_active": row.is_active, "is_archived": row.is_archived, "created_at": row.created_at.isoformat()}
+
+
+async def _coupon_product(session, payload: CouponWrite):
+    product = await session.get(Product, payload.product_id) if payload.product_id else None
+    if payload.product_id and not product:
+        raise HTTPException(status_code=422, detail="Product not found")
+    if product and payload.discounted_price >= product.price:
+        raise HTTPException(status_code=422, detail="The discounted unit price must be lower than the product price")
+    return product
+
+
+async def _coupon_claimed_count(session, coupon_id):
+    return await session.scalar(select(func.count()).select_from(CouponClaim).where(CouponClaim.coupon_id == coupon_id, CouponClaim.is_active.is_(True))) or 0
 
 
 @router.get("/admin/coupons", dependencies=[Depends(require_admin_token)])
-async def admin_coupons(search: str = Query(default="", max_length=80), session: AsyncSession = Depends(get_session)):
-    query = select(Coupon)
-    if search.strip(): query = query.where(Coupon.code.ilike(f"%{search.strip()}%"))
-    rows = (await session.scalars(query.order_by(Coupon.created_at.desc()))).all()
-    return [_coupon_row(row) for row in rows]
+async def admin_coupons(search: str = Query(default="", max_length=80), include_archived: bool = False, session: AsyncSession = Depends(get_session)):
+    claims = select(CouponClaim.coupon_id, func.count().label("count")).where(CouponClaim.is_active.is_(True)).group_by(CouponClaim.coupon_id).subquery()
+    query = select(Coupon, Product, func.coalesce(claims.c.count, 0)).outerjoin(Product, Product.id == Coupon.product_id).outerjoin(claims, claims.c.coupon_id == Coupon.id)
+    if not include_archived:
+        query = query.where(Coupon.is_archived.is_(False))
+    if search.strip():
+        pattern = _search_pattern(search)
+        query = query.where(or_(Coupon.code.ilike(pattern, escape="\\"), Product.name.ilike(pattern, escape="\\")))
+    rows = (await session.execute(query.order_by(Coupon.created_at.desc(), Coupon.id))).all()
+    return [_coupon_row(row, product, claimed) for row, product, claimed in rows]
 
 
 @router.get("/admin/coupons/{coupon_id}", dependencies=[Depends(require_admin_token)])
 async def admin_coupon_detail(coupon_id: UUID, session: AsyncSession = Depends(get_session)):
     row = await session.get(Coupon, coupon_id)
     if not row: raise HTTPException(status_code=404, detail="Coupon not found")
-    return _coupon_row(row)
+    product = await session.get(Product, row.product_id) if row.product_id else None
+    return _coupon_row(row, product, await _coupon_claimed_count(session, row.id))
 
 
 @router.post("/admin/coupons", status_code=201, dependencies=[Depends(require_admin_token)])
 async def create_admin_coupon(payload: CouponWrite, session: AsyncSession = Depends(get_session)):
     if await session.scalar(select(Coupon.id).where(Coupon.code == payload.code)):
         raise HTTPException(status_code=409, detail="Coupon code already exists")
+    product = await _coupon_product(session, payload)
     admin = await _admin_identity(session)
     row = Coupon(**payload.model_dump())
     session.add(row); await session.flush()
-    session.add(AuditLog(admin_id=admin.id, action="coupon.create", entity_type="coupon", entity_id=str(row.id), details={"code": row.code}))
+    session.add(AuditLog(admin_id=admin.id, action="coupon.create", entity_type="coupon", entity_id=str(row.id), details=payload.model_dump(mode="json")))
     await session.commit(); await session.refresh(row)
-    return _coupon_row(row)
+    return _coupon_row(row, product)
 
 
 @router.patch("/admin/coupons/{coupon_id}", dependencies=[Depends(require_admin_token)])
 async def update_admin_coupon(coupon_id: UUID, payload: CouponWrite, session: AsyncSession = Depends(get_session)):
-    row = await session.get(Coupon, coupon_id)
+    row = await session.scalar(select(Coupon).where(Coupon.id == coupon_id).with_for_update())
     if not row: raise HTTPException(status_code=404, detail="Coupon not found")
     duplicate = await session.scalar(select(Coupon.id).where(Coupon.code == payload.code, Coupon.id != row.id))
     if duplicate: raise HTTPException(status_code=409, detail="Coupon code already exists")
+    product = await _coupon_product(session, payload)
+    claimed = await _coupon_claimed_count(session, row.id)
+    if payload.max_users is not None and payload.max_users < claimed:
+        raise HTTPException(status_code=409, detail="Disable extra customer claims before lowering the customer limit below the claimed count")
     admin = await _admin_identity(session)
+    before = _coupon_row(row)
     for key, value in payload.model_dump().items(): setattr(row, key, value)
-    session.add(AuditLog(admin_id=admin.id, action="coupon.update", entity_type="coupon", entity_id=str(row.id), details={"code": row.code}))
+    session.add(AuditLog(admin_id=admin.id, action="coupon.update", entity_type="coupon", entity_id=str(row.id), details={"before": before, "after": payload.model_dump(mode="json")}))
     await session.commit(); await session.refresh(row)
-    return _coupon_row(row)
+    return _coupon_row(row, product, claimed)
+
+
+@router.delete("/admin/coupons/{coupon_id}", dependencies=[Depends(require_admin_token)])
+async def archive_admin_coupon(coupon_id: UUID, session: AsyncSession = Depends(get_session)):
+    row = await session.scalar(select(Coupon).where(Coupon.id == coupon_id).with_for_update())
+    if not row: raise HTTPException(status_code=404, detail="Coupon not found")
+    admin = await _admin_identity(session)
+    row.is_archived = True
+    row.is_active = False
+    session.add(AuditLog(admin_id=admin.id, action="coupon.archive", entity_type="coupon", entity_id=str(row.id), details={"code": row.code}))
+    await session.commit()
+    return {"ok": True}
+
+
+@router.get("/admin/coupons/{coupon_id}/customers", dependencies=[Depends(require_admin_token)])
+async def admin_coupon_customers(coupon_id: UUID, limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0), session: AsyncSession = Depends(get_session)):
+    coupon = await session.get(Coupon, coupon_id)
+    if not coupon: raise HTTPException(status_code=404, detail="Coupon not found")
+    counts = select(CouponRedemption.user_id, func.count().label("count")).where(CouponRedemption.coupon_id == coupon_id).group_by(CouponRedemption.user_id).subquery()
+    query = select(CouponClaim, User, func.coalesce(counts.c.count, 0)).join(User, User.id == CouponClaim.user_id).outerjoin(counts, counts.c.user_id == CouponClaim.user_id).where(CouponClaim.coupon_id == coupon_id)
+    total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = (await session.execute(query.order_by(CouponClaim.created_at.desc(), CouponClaim.id).offset(offset).limit(limit))).all()
+    return {"total": total, "items": [{"id": str(claim.id), "user_id": str(user.id), "telegram_id": user.telegram_id, "username": user.username, "name": user.first_name,
+        "uses": count, "uses_limit": claim.uses_limit, "effective_limit": claim.uses_limit if claim.uses_limit is not None else coupon.uses_per_user,
+        "remaining": max(0, (claim.uses_limit if claim.uses_limit is not None else coupon.uses_per_user) - count),
+        "is_active": claim.is_active, "claimed_at": claim.created_at.isoformat()} for claim, user, count in rows]}
+
+
+@router.patch("/admin/coupons/{coupon_id}/customers/{claim_id}", dependencies=[Depends(require_admin_token)])
+async def update_coupon_customer(coupon_id: UUID, claim_id: UUID, payload: CouponClaimWrite, session: AsyncSession = Depends(get_session)):
+    coupon = await session.scalar(select(Coupon).where(Coupon.id == coupon_id).with_for_update())
+    claim = await session.get(CouponClaim, claim_id)
+    if not coupon or not claim or claim.coupon_id != coupon.id:
+        raise HTTPException(status_code=404, detail="Coupon customer not found")
+    if payload.is_active and not claim.is_active and coupon.max_users is not None and await _coupon_claimed_count(session, coupon.id) >= coupon.max_users:
+        raise HTTPException(status_code=409, detail="The coupon already has the maximum number of active customers")
+    admin = await _admin_identity(session)
+    before = {"uses_limit": claim.uses_limit, "is_active": claim.is_active}
+    claim.uses_limit, claim.is_active = payload.uses_limit, payload.is_active
+    session.add(AuditLog(admin_id=admin.id, action="coupon.customer_update", entity_type="customer", entity_id=str(claim.user_id),
+        details={"coupon_id": str(coupon.id), "code": coupon.code, "before": before, "after": payload.model_dump()}))
+    await session.commit()
+    return {"ok": True}
+
+
+@router.get("/admin/coupons/{coupon_id}/redemptions", dependencies=[Depends(require_admin_token)])
+async def admin_coupon_redemptions(coupon_id: UUID, limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0), session: AsyncSession = Depends(get_session)):
+    if not await session.get(Coupon, coupon_id): raise HTTPException(status_code=404, detail="Coupon not found")
+    query = select(CouponRedemption, User, Order).join(User, User.id == CouponRedemption.user_id).join(Order, Order.id == CouponRedemption.order_id).where(CouponRedemption.coupon_id == coupon_id)
+    total = await session.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = (await session.execute(query.order_by(CouponRedemption.created_at.desc(), CouponRedemption.id).offset(offset).limit(limit))).all()
+    return {"total": total, "items": [{"id": str(redemption.id), "user_id": str(user.id), "username": user.username, "telegram_id": user.telegram_id,
+        "order_id": str(order.id), "order_code": order.public_code, "total": str(order.total), "discount": str(order.discount_total), "created_at": redemption.created_at.isoformat()} for redemption, user, order in rows]}
 
 
 @router.get("/admin/tiers", dependencies=[Depends(require_admin_token)])
@@ -1162,7 +1407,8 @@ async def admin_settings(session: AsyncSession = Depends(get_session)):
     return {"runtime": {"app_env": cfg.app_env, "bsc_chain_id": cfg.bsc_chain_id, "bsc_rpc_configured": bool(cfg.bsc_endpoints),
                          "usdt_contract_configured": bool(cfg.usdt_bep20_contract), "usdt_receiver_configured": bool(cfg.usdt_bep20_receiver_address),
                          "ltc_provider": cfg.ltc_provider, "ltc_provider_configured": bool(cfg.ltc_rpc_url or cfg.ltc_xpub),
-                         "telegram_bot_configured": bool(cfg.telegram_bot_token), "payment_poll_interval": cfg.payment_poll_interval},
+                         "telegram_bot_configured": bool(cfg.telegram_bot_token), "required_channel": cfg.required_channel_username,
+                         "channel_membership_required": True, "payment_poll_interval": cfg.payment_poll_interval},
             "stored": [{"key": row.key, "value": row.value} for row in stored]}
 
 
@@ -1171,6 +1417,7 @@ async def admin_health(session: AsyncSession = Depends(get_session)):
     cfg = get_settings()
     await session.execute(text("SELECT 1"))
     services = {"api": "healthy", "database": "healthy", "telegram_bot": "not_configured" if not cfg.telegram_bot_token else "checking",
+                "required_channel": "not_configured" if not cfg.telegram_bot_token else "checking",
                 "payment_worker": "unknown", "broadcast_worker": "unknown", "redis": "unknown",
                 "bsc_rpc": "not_configured" if not cfg.bsc_endpoints else "checking",
                 "ltc_provider": "not_configured" if not (cfg.ltc_rpc_url or cfg.ltc_xpub) else "configured_unverified"}
@@ -1201,17 +1448,28 @@ async def admin_health(session: AsyncSession = Depends(get_session)):
             identity = await bot.get_me()
             services["telegram_bot"] = "healthy"
             details["telegram_bot"] = {"username": identity.username}
-        except Exception: services["telegram_bot"] = "unavailable"
+            try:
+                membership = await bot.get_chat_member(cfg.required_channel_username, identity.id)
+                services["required_channel"] = "healthy" if membership.status in {"administrator", "creator"} else "admin_permission_required"
+                details["required_channel"] = {"channel": cfg.required_channel_username, "bot_status": membership.status}
+            except Exception:
+                services["required_channel"] = "unavailable"
+                details["required_channel"] = {"channel": cfg.required_channel_username, "action": "Add the bot as a channel administrator"}
+        except Exception:
+            services["telegram_bot"] = "unavailable"
+            services["required_channel"] = "unavailable"
         finally: await bot.session.close()
     return {"services": services, "details": details, "checked_at": datetime.now(UTC).isoformat()}
 
 
 @router.get("/admin/search", dependencies=[Depends(require_admin_token)])
 async def admin_global_search(q: str = Query(min_length=2, max_length=100), session: AsyncSession = Depends(get_session)):
-    term = f"%{q.strip()}%"
-    orders = (await session.scalars(select(Order).where(Order.public_code.ilike(term)).order_by(Order.created_at.desc()).limit(8))).all()
-    customers = (await session.scalars(select(User).where(or_(User.username.ilike(term), User.first_name.ilike(term), cast(User.telegram_id, String).ilike(term))).limit(8))).all()
-    products = (await session.scalars(select(Product).where(Product.name.ilike(term)).limit(8))).all()
+    term = _search_pattern(q)
+    orders = (await session.scalars(select(Order).join(User, User.id == Order.user_id).where(or_(
+        Order.public_code.ilike(term, escape="\\"), _uuid_match(Order.id, q), _customer_search(q)
+    )).order_by(Order.created_at.desc(), Order.id).limit(8))).all()
+    customers = (await session.scalars(select(User).where(_customer_search(q)).order_by(User.created_at.desc(), User.id).limit(8))).all()
+    products = (await session.scalars(select(Product).where(Product.name.ilike(term, escape="\\")).order_by(Product.id).limit(8))).all()
     return {"orders": [{"id": str(row.id), "label": row.public_code, "status": row.status.value} for row in orders],
             "customers": [{"id": str(row.id), "label": row.username or row.first_name, "telegram_id": row.telegram_id} for row in customers],
             "products": [{"id": str(row.id), "label": row.name, "price": str(row.price)} for row in products]}

@@ -90,6 +90,11 @@ The web panel supports product, category, available stock, order, customer walle
 
 ## Railway deployment
 
+For Railway-hosted PostgreSQL and a verified one-time import from Supabase, follow
+[the Railway database migration guide](docs/railway-database-migration.md). The
+backend Railway config runs database preparation automatically before deployment.
+The Neon instructions below remain available for existing external databases.
+
 For the persistent admin maintenance switch, customer announcement behavior, and project-specific credential recovery checklist, see [maintenance and secret rotation](docs/maintenance-and-secret-rotation.md).
 
 Use Neon for `DATABASE_URL`. Set the API service start command to `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}`. Create separate Railway services from the backend image for the bot (`python -m app.bot.main`), payment worker (`python -m app.workers.payment_monitor`), and broadcast worker (`python -m app.workers.broadcast_worker`). Deploy `admin-web` from its own directory, set `API_INTERNAL_URL` to the API service's Railway hostname (for example, `http://nova-api.railway.internal` for a private host or `https://nova-api.up.railway.app` for a public domain; a bare `.up.railway.app` hostname is also accepted), and set the same `ADMIN_API_TOKEN` on the API and web service. `ADMIN_API_TOKEN` authenticates requests; `API_INTERNAL_URL` is the separate address the dashboard uses to reach the API. For local `npm run dev`, set `API_INTERNAL_URL=http://127.0.0.1:8000`. Give the web panel a public domain; expose only the API webhook route publicly if Alchemy needs to call it. Set the API health check to `/api/v1/health`.

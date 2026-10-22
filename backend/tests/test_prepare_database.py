@@ -1,0 +1,109 @@
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from app import prepare_database as preparation
+
+
+def test_credentials_use_environment_and_do_not_inherit_pg_service(monkeypatch):
+    monkeypatch.setenv("PGSERVICE", "unrelated")
+    env = preparation.postgres_environment(
+        "postgresql+asyncpg://postgres.project:p%40ss@source:5432/postgres?sslmode=require")
+    assert env["PGPASSWORD"] == "p@ss"
+    assert env["PGUSER"] == "postgres.project"
+    assert env["PGSSLMODE"] == "require"
+    assert "PGSERVICE" not in env
+
+
+@pytest.mark.asyncio
+async def test_completed_import_never_contacts_source(monkeypatch):
+    target = AsyncMock()
+    target.scalar.return_value = True
+    engine = MagicMock(side_effect=AssertionError("Must not contact retired source"))
+    monkeypatch.setattr(preparation, "database_engine", engine)
+    await preparation.import_once(target, "retired-source", "target")
+    engine.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_requires_stopped_writers(monkeypatch):
+    monkeypatch.delenv("DATABASE_IMPORT_WRITERS_STOPPED", raising=False)
+    target = AsyncMock()
+    target.scalar.return_value = False
+    with pytest.raises(RuntimeError, match="Stop all old"):
+        await preparation.import_once(target, "source", "target")
+    target.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_never_overwrites_nonempty_destination(monkeypatch):
+    monkeypatch.setenv("DATABASE_IMPORT_WRITERS_STOPPED", "yes")
+    target = AsyncMock()
+    target.scalar.return_value = False
+    monkeypatch.setattr(preparation, "public_objects", AsyncMock(return_value=[("wallets", "r")]))
+    tool = AsyncMock()
+    monkeypatch.setattr(preparation, "run_tool", tool)
+    with pytest.raises(RuntimeError, match="destination is not empty"):
+        await preparation.import_once(target, "source", "target")
+    tool.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "mismatch", "restore_failure"])
+async def test_verifies_contents_before_recording_completion(monkeypatch, mode):
+    monkeypatch.setenv("DATABASE_IMPORT_WRITERS_STOPPED", "yes")
+    target = AsyncMock()
+    target.scalar.return_value = False
+    source = AsyncMock()
+    source.execution_options.return_value = source
+    source.scalar.side_effect = [True, "snapshot-id"]
+    source.begin = MagicMock()
+    source.begin.return_value.__aenter__ = AsyncMock()
+    source.begin.return_value.__aexit__ = AsyncMock(return_value=False)
+    engine = MagicMock()
+    engine.connect.return_value.__aenter__ = AsyncMock(return_value=source)
+    engine.connect.return_value.__aexit__ = AsyncMock(return_value=False)
+    engine.begin.return_value.__aenter__ = AsyncMock(return_value=source)
+    engine.begin.return_value.__aexit__ = AsyncMock(return_value=False)
+    engine.dispose = AsyncMock()
+    monkeypatch.setattr(preparation, "database_engine", lambda _: engine)
+    monkeypatch.setattr(preparation, "public_objects", AsyncMock(return_value=[]))
+    expected = {(name, "r"): (2, 100, 200) for name in
+                ("users", "wallets", "orders", "inventory_items", "deposit_addresses")}
+    expected[("address_seq", "S")] = (5, True)
+    monkeypatch.setattr(preparation, "manifest", AsyncMock(side_effect=[
+        expected, expected, {} if mode == "mismatch" else expected]))
+    tool = AsyncMock()
+    if mode == "restore_failure":
+        tool.side_effect = [None, RuntimeError("Restore failed")]
+    monkeypatch.setattr(preparation, "run_tool", tool)
+    source_url = "postgresql://u:secret@source/db"
+    target_url = "postgresql://u:secret@target/db"
+    if mode != "success":
+        with pytest.raises(RuntimeError, match="verification failed|Restore failed"):
+            await preparation.import_once(target, source_url, target_url)
+        target.execute.assert_not_called()
+        target.commit.assert_not_called()
+    else:
+        await preparation.import_once(target, source_url, target_url)
+        assert "CREATE TABLE" in str(target.execute.call_args_list[0].args[0])
+        target.commit.assert_awaited_once()
+    dump, restore = tool.call_args_list
+    assert "--snapshot=snapshot-id" in dump.args
+    assert "--single-transaction" in restore.args
+    assert "--clean" not in restore.args
+    assert "secret" not in str(dump.args) + str(restore.args)
+    engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_subprocess_failure_is_reported_without_raw_output(monkeypatch):
+    process = AsyncMock()
+    process.wait.return_value = 1
+    monkeypatch.setattr(preparation.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    with pytest.raises(RuntimeError, match="Import is not marked complete"):
+        await preparation.run_tool("pg_restore", "archive.dump")
+
+
+def test_identifier_quoting():
+    assert preparation.quote('a"b') == '"a""b"'

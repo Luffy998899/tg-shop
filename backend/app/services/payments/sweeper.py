@@ -14,6 +14,7 @@ from app.core.db import SessionLocal
 from app.models.entities import BlockchainTransaction, DepositAddress, DepositSweep
 from app.services.inventory import decrypt_inventory, encrypt_inventory
 from app.services.payments.addresses import derive_bsc_deposit_address
+from app.services.maintenance import load_maintenance
 
 log = logging.getLogger("nova.payment-sweeper")
 ACTIVE_SWEEP_STATES = ("QUEUED", "NEEDS_GAS", "WAITING_CONFIRMATIONS", "FUNDING", "SWEEPING", "RETURNING_GAS")
@@ -238,6 +239,9 @@ async def process_bsc_sweeps() -> None:
     settings = get_settings()
     if not settings.bsc_sweep_enabled:
         return
+    async with SessionLocal() as session:
+        if (await load_maintenance(session))["enabled"]:
+            return
     clients = _clients()
     if not clients:
         return
@@ -258,6 +262,9 @@ async def process_bsc_sweeps() -> None:
             payer = _accounts(settings)
             nonce_allocator = _PendingNonceAllocator(client, payer.address)
             for job_id in job_ids:
+                async with SessionLocal() as session:
+                    if (await load_maintenance(session))["enabled"]:
+                        break
                 try:
                     await _progress_sweep(client, job_id, settings, receipt_clients=clients,
                                           nonce_allocator=nonce_allocator)

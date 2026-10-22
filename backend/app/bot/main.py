@@ -34,6 +34,7 @@ from app.services.payments.addresses import get_or_create_bsc_deposit_address, r
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
 from app.services.catalog import custom_emoji_markup, format_warranty, product_added_notice, stock_added_notice, render_product_text, button_emoji_parts
 from app.services.wallet import post_wallet_transaction
+from app.services.maintenance import load_maintenance, set_maintenance
 
 logging.basicConfig(level=logging.INFO)
 dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
@@ -1159,6 +1160,38 @@ async def checkout_usdt(query: CallbackQuery) -> None:
     await query.answer("Top up your wallet from Deposit, then check out with Wallet.", show_alert=True)
 
 
+@dp.message(Command("maintenance"))
+async def admin_maintenance_command(message: Message, command: CommandObject) -> None:
+    if not message.from_user:
+        return
+    async with SessionLocal() as session, session.begin():
+        admin = await session.scalar(select(Admin).where(
+            Admin.telegram_id == message.from_user.id, Admin.is_active.is_(True)))
+        role = await session.get(AdminRole, admin.role_id) if admin else None
+        permissions = set(role.permissions or []) if role else set()
+        if not admin or not ({"*", "settings:manage"} & permissions):
+            await message.answer("Access denied.")
+            return
+        current = await load_maintenance(session)
+        args = (command.args or "").split(maxsplit=1)
+        if not args:
+            await message.answer(f"Maintenance is {'ON' if current['enabled'] else 'OFF'}.\n"
+                                 "/maintenance on [message] · Pause the bot and broadcast\n"
+                                 "/maintenance off · Reopen the bot")
+            return
+        if args[0].lower() not in {"on", "off"}:
+            await message.answer("Use /maintenance on [message] or /maintenance off.")
+            return
+        text = args[1].strip() if len(args) > 1 else current["message"]
+        if not text or len(text) > 4000:
+            await message.answer("Enter a maintenance message of 1–4000 characters.")
+            return
+        result = await set_maintenance(session, admin.id, enabled=args[0].lower() == "on", message=text)
+    await message.answer(
+        f"Maintenance is {'ON' if result['enabled'] else 'OFF'}."
+        + (f" Announcement queued for {result['recipients']} customers." if result["broadcast_id"] else ""))
+
+
 @dp.message(Command("admin"))
 async def admin_pending(message: Message) -> None:
     if not message.from_user:
@@ -1176,6 +1209,8 @@ async def admin_pending(message: Message) -> None:
         orders = (await session.scalars(select(Order).where(Order.status == OrderStatus.PAID_AWAITING_ADMIN).order_by(Order.created_at))).all() if can_deliver else []
     lines = ["🛠 <b>Admin tools</b>"]
     lines.append("/admin · Show this menu")
+    if {"*", "settings:manage"} & permissions:
+        lines.append("/maintenance on [message] · Pause the bot and broadcast\n/maintenance off · Reopen the bot")
     if can_deliver:
         lines.append("/deliver ORDER_CODE delivery text · Fulfill a pending order")
         lines.append("\n🚚 <b>Pending deliveries</b>")

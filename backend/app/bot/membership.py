@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.models.entities import Admin
 from app.services.customers import sync_customer_identity
+from app.services.maintenance import load_maintenance
 
 
 def channel_username() -> str:
@@ -53,9 +54,17 @@ class CustomerAccessMiddleware(BaseMiddleware):
             user = await sync_customer_identity(session, actor)
             admin = await session.scalar(select(Admin.id).where(Admin.telegram_id == actor.id, Admin.is_active.is_(True)))
             verified = bool(user and user.channel_verified_at and user.verified_channel == channel_username())
+            maintenance = await load_maintenance(session)
         # Keep operator tools available even when Telegram cannot check the channel.
         if admin:
             return await handler(event, data)
+        if maintenance["enabled"]:
+            if data.get("state"):
+                await data["state"].clear()
+            if isinstance(event, CallbackQuery):
+                await event.answer("The bot is under maintenance. Please try again later.", show_alert=True)
+            await message.answer(maintenance["message"], parse_mode=None)
+            return
         member = await is_channel_member(data["bot"], actor.id)
         if member is True and isinstance(event, CallbackQuery) and event.data == "membership:verify":
             return await handler(event, data)

@@ -24,6 +24,7 @@ from app.services.payments.sweeper import queue_bnb_recovery
 from app.services.wallet import InsufficientBalance, post_wallet_transaction
 from app.services.customers import find_credit_customer
 from app.core.bot_ui import default_bot_ui, load_bot_ui
+from app.services.maintenance import DEFAULT_MESSAGE, load_maintenance, set_maintenance
 
 router = APIRouter(prefix="/api/v1")
 
@@ -1398,6 +1399,31 @@ async def admin_reports(days: int = Query(default=30, ge=1, le=365), session: As
             "average_order_value": str(Decimal(total_revenue) / order_count if order_count else Decimal("0")),
             "daily": [{"date": str(day), "orders": count, "revenue": str(revenue)} for day, count, revenue in daily_rows],
             "top_products": [{"name": name, "quantity": int(quantity or 0), "revenue": str(revenue or 0)} for name, quantity, revenue in product_rows]}
+
+
+class MaintenanceWrite(BaseModel):
+    enabled: bool
+    message: str = Field(default=DEFAULT_MESSAGE, min_length=1, max_length=4000)
+
+    @field_validator("message")
+    @classmethod
+    def clean_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Maintenance message is required")
+        return value.strip()
+
+
+@router.get("/admin/maintenance", dependencies=[Depends(require_admin_token)])
+async def admin_maintenance(session: AsyncSession = Depends(get_session)):
+    return await load_maintenance(session)
+
+
+@router.put("/admin/maintenance", dependencies=[Depends(require_admin_token)])
+async def update_admin_maintenance(payload: MaintenanceWrite, session: AsyncSession = Depends(get_session)):
+    admin = await _admin_identity(session)
+    result = await set_maintenance(session, admin.id, enabled=payload.enabled, message=payload.message)
+    await session.commit()
+    return result
 
 
 @router.get("/admin/settings", dependencies=[Depends(require_admin_token)])

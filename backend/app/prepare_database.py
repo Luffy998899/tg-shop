@@ -64,12 +64,16 @@ def database_engine(url: str):
 
 
 async def public_objects(connection):
-    return (await connection.execute(text(
+    rows = (await connection.execute(text(
         "SELECT c.relname, c.relkind FROM pg_class c "
         "JOIN pg_namespace n ON n.oid=c.relnamespace "
         "WHERE n.nspname='public' AND c.relkind IN ('r','p','S','v','m','f') "
         "ORDER BY c.relname"
     ))).all()
+    # asyncpg returns PostgreSQL's internal "char" (relkind) as bytes.
+    # Normalize before table/sequence comparisons and content verification.
+    return [(name, kind.decode("ascii") if isinstance(kind, bytes) else kind)
+            for name, kind in rows]
 
 
 async def manifest(connection):

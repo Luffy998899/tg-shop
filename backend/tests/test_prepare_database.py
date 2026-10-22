@@ -107,3 +107,24 @@ async def test_subprocess_failure_is_reported_without_raw_output(monkeypatch):
 
 def test_identifier_quoting():
     assert preparation.quote('a"b') == '"a""b"'
+
+
+@pytest.mark.asyncio
+async def test_asyncpg_byte_relation_types_include_table_data_and_sequences():
+    connection = AsyncMock()
+    result = MagicMock()
+    result.all.return_value = [("wallets", b"r"), ("address_seq", b"S")]
+    connection.execute.return_value = result
+    objects = await preparation.public_objects(connection)
+    assert objects == [("wallets", "r"), ("address_seq", "S")]
+
+    table_result = MagicMock()
+    table_result.one.return_value = (2, 100, 200)
+    sequence_result = MagicMock()
+    sequence_result.one.return_value = (5, True)
+    # SET timezone, SET float precision, object listing, table checksum, sequence.
+    connection.execute.side_effect = [None, None, result, table_result, sequence_result]
+    assert await preparation.manifest(connection) == {
+        ("wallets", "r"): (2, 100, 200),
+        ("address_seq", "S"): (5, True),
+    }

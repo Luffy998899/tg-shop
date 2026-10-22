@@ -100,9 +100,25 @@ async def test_verifies_contents_before_recording_completion(monkeypatch, mode):
 async def test_subprocess_failure_is_reported_without_raw_output(monkeypatch):
     process = AsyncMock()
     process.wait.return_value = 1
+    process.stderr.read.side_effect = [
+        b'pg_restore: error: could not execute query: ERROR: schema "public" already exists\n'
+        b'Command was: CREATE SCHEMA public;\nDETAIL: private customer data\n', b'']
     monkeypatch.setattr(preparation.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
-    with pytest.raises(RuntimeError, match="Import is not marked complete"):
+    with pytest.raises(RuntimeError, match="Import is not marked complete") as failure:
         await preparation.run_tool("pg_restore", "archive.dump")
+    assert 'schema "public" already exists' in str(failure.value)
+    assert "CREATE SCHEMA" not in str(failure.value)
+    assert "private customer" not in str(failure.value)
+
+
+def test_tool_diagnostics_redact_passwords_urls_and_literals():
+    message = preparation.tool_error_summary(
+        b"pg_restore: error: connection postgresql://user:hunter2@host/db failed password=hunter2 'row data'\n"
+        b"DETAIL: another private row\n", {"PGPASSWORD": "hunter2"})
+    assert "hunter2" not in message
+    assert "postgresql://" not in message
+    assert "row data" not in message
+    assert "private row" not in message
 
 
 def test_identifier_quoting():

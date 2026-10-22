@@ -6,6 +6,7 @@ Credentials and subprocess output are deliberately never printed.
 import asyncio
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 
@@ -53,9 +54,35 @@ def postgres_environment(database_url: str) -> dict[str, str]:
 
 async def run_tool(*args: str, env=None) -> None:
     process = await asyncio.create_subprocess_exec(
-        *args, env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        *args, env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    # Drain stderr while the tool runs so a full pipe cannot block the restore.
+    # Keep only a bounded tail; never print SQL, COPY contents, DETAIL or CONTEXT.
+    tail = bytearray()
+    while chunk := await process.stderr.read(4096):
+        tail.extend(chunk)
+        del tail[:-65536]
     if await process.wait():
-        raise RuntimeError(f"{Path(args[0]).name} failed. Import is not marked complete; services must stay stopped.")
+        detail = tool_error_summary(bytes(tail), env or os.environ)
+        raise RuntimeError(
+            f"{Path(args[0]).name} failed: {detail} "
+            "Import is not marked complete; services must stay stopped.")
+
+
+def tool_error_summary(stderr: bytes, env) -> str:
+    """Return one redacted primary error, excluding SQL and customer row details."""
+    lines = stderr.decode("utf-8", errors="replace").splitlines()
+    primary = next((line.strip() for line in lines
+                    if re.match(r"^(?:pg_(?:dump|restore): error:|ERROR:|FATAL:)", line)), "")
+    if not primary:
+        return "No primary PostgreSQL error was provided."
+    for key, value in env.items():
+        if value and (key == "PGPASSWORD" or any(word in key.upper() for word in
+                       ("SECRET", "TOKEN", "PASSWORD", "MNEMONIC", "KEY", "DATABASE_URL", "SOURCE_URL"))):
+            primary = primary.replace(value, "[redacted]")
+    primary = re.sub(r"\b[a-z][a-z0-9+.-]*://\S+", "[connection redacted]", primary, flags=re.I)
+    primary = re.sub(r"'[^']*'", "'[value redacted]'", primary)
+    primary = re.sub(r"(?i)\b(password|passfile)\s*=\s*\S+", r"\1=[redacted]", primary)
+    return primary[:500]
 
 
 def database_engine(url: str):

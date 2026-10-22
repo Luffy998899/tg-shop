@@ -65,7 +65,8 @@ newer orders and payments; do not simply restart the old deployments.
 
 Temporary dump files are removed when the command finishes. They are not a
 durable backup. Persistent data and the completion marker live in PostgreSQL.
-Credentials and raw subprocess output are suppressed from logs.
+Credentials and raw subprocess output are suppressed from logs. On failure, a
+redacted primary PostgreSQL error is shown without SQL statements or row details.
 
 References: [Railway pre-deploy](https://docs.railway.com/deployments/pre-deploy-command),
 [Railway PostgreSQL](https://docs.railway.com/databases/postgresql),

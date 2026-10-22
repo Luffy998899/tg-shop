@@ -52,6 +52,8 @@ uses PostgreSQL directly.
 ## Failure handling
 
 Restore runs in a single transaction: a restore error rolls back the restore.
+The existing empty `public` schema is reused; only its schema-creation entry is
+excluded from the archive's restore list. All table and sequence entries remain.
 Verification runs afterwards; a mismatch leaves imported data unmarked and
 blocks retries against that nonempty destination. Keep services stopped and
 inspect it. Recreate only the failed new destination after confirming it has no

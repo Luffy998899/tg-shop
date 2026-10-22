@@ -85,6 +85,18 @@ def tool_error_summary(stderr: bytes, env) -> str:
     return primary[:500]
 
 
+def restore_contents_listing(listing: str) -> str:
+    """Reuse the destination public schema without dropping or recreating it.
+
+    Filter only the schema container's TOC entry. Tables, data, sequence values,
+    constraints and all other entries remain subject to atomic restore.
+    """
+    return "".join(
+        line for line in listing.splitlines(keepends=True)
+        if not re.match(r"^\d+;\s+\d+\s+\d+\s+SCHEMA\s+-\s+public(?:\s|$)", line)
+    )
+
+
 def database_engine(url: str):
     normalized, connect_args = async_database_config(url)
     return create_async_engine(normalized, connect_args=connect_args, poolclass=NullPool)
@@ -165,10 +177,17 @@ async def import_once(target, source_url: str, target_url: str) -> None:
                     print("Copying application schema and data into Railway...", flush=True)
                     await run_tool("pg_dump", "--format=custom", "--schema=public", "--no-owner",
                                    "--no-privileges", f"--snapshot={snapshot}", f"--file={archive}", env=source_env)
+                    listing_path = Path(directory) / "restore.list"
+                    await run_tool("pg_restore", "--list", f"--file={listing_path}", archive,
+                                   env=target_env)
+                    listing_path.write_text(
+                        restore_contents_listing(listing_path.read_text(encoding="utf-8")),
+                        encoding="utf-8")
                     # A restore error rolls back all imported schema/data. Never --clean.
                     await run_tool("pg_restore", "--dbname=" + target_env["PGDATABASE"],
                                    "--single-transaction", "--exit-on-error", "--no-owner",
-                                   "--no-privileges", "--no-tablespaces", archive, env=target_env)
+                                   "--no-privileges", "--no-tablespaces",
+                                   f"--use-list={listing_path}", archive, env=target_env)
         # Catch accidental source writes during the cutover as well as copy errors.
         async with source_engine.begin() as latest_source:
             latest = await manifest(latest_source)

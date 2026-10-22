@@ -1,4 +1,5 @@
 from unittest.mock import AsyncMock, MagicMock
+from pathlib import Path
 
 import pytest
 
@@ -73,9 +74,18 @@ async def test_verifies_contents_before_recording_completion(monkeypatch, mode):
     expected[("address_seq", "S")] = (5, True)
     monkeypatch.setattr(preparation, "manifest", AsyncMock(side_effect=[
         expected, expected, {} if mode == "mismatch" else expected]))
-    tool = AsyncMock()
-    if mode == "restore_failure":
-        tool.side_effect = [None, RuntimeError("Restore failed")]
+    async def simulate_tool(*args, **kwargs):
+        if "--list" in args:
+            output = next(arg.removeprefix("--file=") for arg in args if arg.startswith("--file="))
+            Path(output).write_text("6; 2615 2200 SCHEMA - public postgres\n"
+                                    "7; 1259 100 TABLE public wallets postgres\n", encoding="utf-8")
+        elif args[0] == "pg_restore":
+            output = next(arg.removeprefix("--use-list=") for arg in args if arg.startswith("--use-list="))
+            assert "SCHEMA - public" not in Path(output).read_text(encoding="utf-8")
+            assert "TABLE public wallets" in Path(output).read_text(encoding="utf-8")
+            if mode == "restore_failure":
+                raise RuntimeError("Restore failed")
+    tool = AsyncMock(side_effect=simulate_tool)
     monkeypatch.setattr(preparation, "run_tool", tool)
     source_url = "postgresql://u:secret@source/db"
     target_url = "postgresql://u:secret@target/db"
@@ -88,7 +98,7 @@ async def test_verifies_contents_before_recording_completion(monkeypatch, mode):
         await preparation.import_once(target, source_url, target_url)
         assert "CREATE TABLE" in str(target.execute.call_args_list[0].args[0])
         target.commit.assert_awaited_once()
-    dump, restore = tool.call_args_list
+    dump, listing, restore = tool.call_args_list
     assert "--snapshot=snapshot-id" in dump.args
     assert "--single-transaction" in restore.args
     assert "--clean" not in restore.args
@@ -123,6 +133,21 @@ def test_tool_diagnostics_redact_passwords_urls_and_literals():
 
 def test_identifier_quoting():
     assert preparation.quote('a"b') == '"a""b"'
+
+
+def test_restore_reuses_only_public_schema_and_preserves_all_contents():
+    entries = [
+        "; Archive TOC\n",
+        "6; 2615 2200 SCHEMA - public pg_database_owner\n",
+        "7; 2615 2201 SCHEMA - other postgres\n",
+        "8; 1259 2202 TABLE public wallets postgres\n",
+        "9; 0 2202 TABLE DATA public wallets postgres\n",
+        "10; 0 2203 SEQUENCE SET public deposit_index postgres\n",
+        "11; 0 0 COMMENT - SCHEMA public postgres\n",
+        "12; 2606 2204 FK CONSTRAINT public wallets wallets_user_id_fkey postgres\n",
+    ]
+    assert preparation.restore_contents_listing("".join(entries)) == "".join(
+        [entries[0], *entries[2:]])
 
 
 @pytest.mark.asyncio

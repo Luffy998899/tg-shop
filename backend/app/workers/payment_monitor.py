@@ -17,6 +17,7 @@ from app.services.wallet import post_wallet_transaction
 from app.services.inventory import decrypt_inventory
 from app.services.telegram_orders import delivered_order_message
 from app.services.payments.sweeper import process_bsc_sweeps
+from app.services.payments.deposit_policy import MIN_CREDIT_USDT, MAX_CREDIT_USDT
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("nova.payment-monitor")
@@ -262,7 +263,10 @@ async def _credit_user_deposit_if_confirmed(session, tx: BlockchainTransaction,
                                            confirmations: int, threshold: int) -> None:
     if not tx.deposit_address_id or not tx.user_id or tx.credited_at or confirmations < threshold:
         return
-    if tx.amount < Decimal("0.01") or tx.amount > Decimal("10000"):
+    if Decimal("0") <= tx.amount < MIN_CREDIT_USDT:
+        tx.credit_status = "BELOW_MINIMUM"
+        return
+    if tx.amount < 0 or tx.amount > MAX_CREDIT_USDT:
         tx.credit_status = "FAILED"
         log.warning("BSC transfer outside credit limits ignored for %s", tx.tx_hash)
         return

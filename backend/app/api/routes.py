@@ -21,6 +21,7 @@ from app.services.catalog import product_added_notice, stock_added_notice
 from app.services.payments.alchemy import is_bsc_address_activity, verify_webhook_signature
 from app.services.orders import deliver_manual_order
 from app.services.payments.sweeper import queue_bnb_recovery
+from app.services.payments.deposit_policy import deposit_status, unresolved_deposit
 from app.services.wallet import InsufficientBalance, post_wallet_transaction
 from app.services.customers import find_credit_customer
 from app.core.bot_ui import default_bot_ui, load_bot_ui
@@ -567,7 +568,7 @@ async def admin_payments(
             "customer": {"telegram_id": user.telegram_id, "username": user.username, "name": user.first_name},
             "network": tx.network, "asset": "USDT", "expected_amount": str(tx.amount),
             "credit_amount": str(tx.amount), "receiver": tx.receiver,
-            "status": "CREDITED" if tx.credited_at else ("IGNORED" if tx.credit_status == "IGNORED_TREASURY" else ("FAILED" if tx.credit_status == "FAILED" else "CONFIRMING")),
+            "status": deposit_status(tx, get_settings().bsc_confirmations),
             "expires_at": created, "created_at": created,
             "transactions": [{"hash": tx.tx_hash, "amount": str(tx.amount),
                 "confirmations": tx.confirmations, "block_number": tx.block_number,
@@ -613,7 +614,7 @@ async def admin_queue_all_deposit_sweeps(session: AsyncSession = Depends(get_ses
     ).distinct())).all())
     pending_ids = set((await session.scalars(select(BlockchainTransaction.deposit_address_id).where(
         BlockchainTransaction.deposit_address_id.in_(address_ids),
-        BlockchainTransaction.credited_at.is_(None),
+        unresolved_deposit(settings.bsc_confirmations),
     ).distinct())).all())
     credit_times = dict((await session.execute(select(
         BlockchainTransaction.deposit_address_id,
@@ -713,7 +714,7 @@ async def admin_payment_detail(invoice_id: UUID, session: AsyncSession = Depends
             WalletTransaction.idempotency_key == f"chain:BEP20:{tx.tx_hash}:{tx.event_index}"))
         created = tx.block_timestamp.isoformat()
         return {"id": str(tx.id), "code": f"DEP-{tx.tx_hash.removeprefix('0x')[:8].upper()}",
-            "kind": "deposit", "status": "CREDITED" if tx.credited_at else ("IGNORED" if tx.credit_status == "IGNORED_TREASURY" else ("FAILED" if tx.credit_status == "FAILED" else "CONFIRMING")),
+            "kind": "deposit", "status": deposit_status(tx, get_settings().bsc_confirmations),
             "network": tx.network, "asset": "USDT", "expected_amount": str(tx.amount),
             "credit_amount": str(tx.amount), "receiver": tx.receiver, "created_at": created,
             "expires_at": created,

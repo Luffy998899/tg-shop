@@ -14,6 +14,7 @@ from app.core.db import SessionLocal
 from app.models.entities import BlockchainTransaction, DepositAddress, DepositSweep
 from app.services.inventory import decrypt_inventory, encrypt_inventory
 from app.services.payments.addresses import derive_bsc_deposit_address
+from app.services.payments.deposit_policy import unresolved_deposit
 from app.services.maintenance import load_maintenance
 
 log = logging.getLogger("nova.payment-sweeper")
@@ -151,7 +152,7 @@ async def _queue_threshold_sweeps(client: Web3, settings) -> None:
                 continue
             uncredited = await session.scalar(select(func.count()).select_from(BlockchainTransaction).where(
                 BlockchainTransaction.deposit_address_id == address.id,
-                BlockchainTransaction.credited_at.is_(None),
+                unresolved_deposit(settings.bsc_confirmations),
             ))
             if uncredited:
                 continue
@@ -221,7 +222,7 @@ async def queue_bnb_recovery(session, tx_hash: str):
         raise ValueError("A sweep is already active for this deposit address; retry after it finishes")
     uncredited = await session.scalar(select(func.count()).select_from(BlockchainTransaction).where(
         BlockchainTransaction.deposit_address_id == address.id,
-        BlockchainTransaction.credited_at.is_(None),
+        unresolved_deposit(settings.bsc_confirmations),
     ))
     if uncredited:
         raise ValueError("This address has an uncredited USDT transfer; resolve it before sweeping")
@@ -622,7 +623,7 @@ async def _has_uncredited_transfers(address_id) -> bool:
     async with SessionLocal() as session:
         count = await session.scalar(select(func.count()).select_from(BlockchainTransaction).where(
             BlockchainTransaction.deposit_address_id == address_id,
-            BlockchainTransaction.credited_at.is_(None),
+            unresolved_deposit(get_settings().bsc_confirmations),
         ))
     return bool(count)
 

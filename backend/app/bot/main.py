@@ -859,8 +859,10 @@ async def product_callback(query: CallbackQuery) -> None:
         product = await session.scalar(select(Product).where(Product.id == product_uuid).options(selectinload(Product.bulk_prices)))
         stock = await session.scalar(select(func.count()).select_from(InventoryItem).where(
             InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.AVAILABLE))
-        sold_count = await session.scalar(select(func.count()).select_from(InventoryItem).where(
-            InventoryItem.product_id == product_uuid, InventoryItem.status == InventoryStatus.SOLD))
+        sold_count = await session.scalar(
+            select(func.coalesce(func.sum(OrderItem.quantity), 0))
+            .join(Order, Order.id == OrderItem.order_id)
+            .where(OrderItem.product_id == product_uuid, Order.status == OrderStatus.FULFILLED))
         ui = await load_bot_ui(session)
     if not product:
         await query.answer("Product not found", show_alert=True)

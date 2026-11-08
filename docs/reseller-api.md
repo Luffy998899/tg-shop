@@ -2,7 +2,7 @@
 
 Connect a reseller bot to Nova Keys in three steps: enable access in the admin panel, create a reseller key from **Reseller / API** in the shop bot, then call the endpoints below. Keep the key on your server. Never put it in a browser, mobile app, public repository, or customer-facing message.
 
-Base URL: `https://YOUR-API-HOST/api/v1`
+Base URL: `https://tg-shop-production-7680.up.railway.app/api/v1`
 
 ## Authentication
 
@@ -28,12 +28,12 @@ Use a unique, stable `request_id` (8–14 letters, numbers, underscores, or hyph
 
 ```bash
 curl -H 'X-API-Key: YOUR_RESELLER_KEY' \
-  https://YOUR-API-HOST/api/v1/reseller/products
+  https://tg-shop-production-7680.up.railway.app/api/v1/reseller/products
 
 curl -X POST -H 'Content-Type: application/json' \
   -H 'X-API-Key: YOUR_RESELLER_KEY' \
   -d '{"product_id":"PRODUCT_UUID","quantity":1,"request_id":"order-2026-000001"}' \
-  https://YOUR-API-HOST/api/v1/reseller/purchases
+  https://tg-shop-production-7680.up.railway.app/api/v1/reseller/purchases
 ```
 
 ## Errors

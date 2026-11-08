@@ -639,7 +639,9 @@ async def api_menu_callback(query: CallbackQuery) -> None:
         reply_markup=key_markup, parse_mode="HTML")
     try:
         from pathlib import Path
-        guide = Path(__file__).resolve().parents[3] / "docs" / "reseller-api.md"
+        # Keep a packaged copy under app/docs because the bot Docker build
+        # context is backend/ and only includes backend/app.
+        guide = Path(__file__).resolve().parents[1] / "docs" / "reseller-api.md"
         await query.message.answer_document(BufferedInputFile(guide.read_bytes(), filename="Nova-Keys-Reseller-API.md"),
                                             caption="Reseller API integration guide")
     except OSError:

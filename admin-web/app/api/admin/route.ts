@@ -179,7 +179,8 @@ async function proxyAdminRequest(request: NextRequest) {
     if (!/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: "Invalid product id." }, { status: 400 });
     path = `${paths.stock}/${id}/stock`;
   }
-  if (resource === "stock" && ["PATCH", "DELETE"].includes(request.method)) {
+  if (resource === "stock" && ["PATCH", "DELETE"].includes(request.method) &&
+      !(request.method === "DELETE" && request.nextUrl.searchParams.get("all") === "true")) {
     const id = request.nextUrl.searchParams.get("id") ?? "";
     const itemId = request.nextUrl.searchParams.get("item_id") ?? "";
     if (!/^[0-9a-f-]{36}$/i.test(id) || !/^[0-9a-f-]{36}$/i.test(itemId)) {

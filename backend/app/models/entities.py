@@ -147,6 +147,13 @@ class WalletTransaction(Base, IDMixin):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class ResellerCredential(Base, IDMixin, TimestampMixin):
+    __tablename__ = "reseller_credentials"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+
 class Order(Base, IDMixin, TimestampMixin):
     __tablename__ = "orders"
     public_code: Mapped[str] = mapped_column(String(16), unique=True, index=True)

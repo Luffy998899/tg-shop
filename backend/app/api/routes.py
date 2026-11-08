@@ -13,13 +13,13 @@ from sqlalchemy import case, cast, delete, func, literal, Numeric, or_, select, 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.db import get_session
+from app.core.db import SessionLocal, get_session
 from app.core.config import get_settings
-from app.models.entities import Admin, AdminRole, AuditLog, BlockchainTransaction, Broadcast, BroadcastDelivery, Category, Coupon, CouponClaim, CouponRedemption, CustomerTier, DeliveryMode, DepositAddress, DepositInvoice, DepositSweep, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, ProductBulkPrice, ReplacementRequest, Setting, User, Wallet, WalletTransaction
+from app.models.entities import Admin, AdminRole, AuditLog, BlockchainTransaction, Broadcast, BroadcastDelivery, Category, Coupon, CouponClaim, CouponRedemption, CustomerTier, DeliveryMode, DepositAddress, DepositInvoice, DepositSweep, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, ProductBulkPrice, ReplacementRequest, ResellerCredential, Setting, User, Wallet, WalletTransaction
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
 from app.services.catalog import product_added_notice, stock_added_notice
 from app.services.payments.alchemy import is_bsc_address_activity, verify_webhook_signature
-from app.services.orders import deliver_manual_order
+from app.services.orders import deliver_manual_order, purchase_product
 from app.services.payments.sweeper import queue_bnb_recovery
 from app.services.payments.deposit_policy import deposit_status, unresolved_deposit
 from app.services.wallet import InsufficientBalance, post_wallet_transaction
@@ -28,6 +28,73 @@ from app.core.bot_ui import default_bot_ui, load_bot_ui
 from app.services.maintenance import DEFAULT_MESSAGE, load_maintenance, set_maintenance
 
 router = APIRouter(prefix="/api/v1")
+
+
+async def reseller_enabled(session: AsyncSession) -> bool:
+    return (await session.scalar(select(Setting.value).where(Setting.key == "reseller_api_enabled"))) == "true"
+
+
+@router.get("/reseller/products")
+async def reseller_products(x_api_key: str | None = Header(default=None)):
+    async with SessionLocal() as session:
+        credential = await _reseller_auth(session, x_api_key)
+        rows = (await session.execute(select(Product, func.count(InventoryItem.id)).outerjoin(
+            InventoryItem, (InventoryItem.product_id == Product.id) & (InventoryItem.status == InventoryStatus.AVAILABLE)
+        ).where(Product.is_active.is_(True)).group_by(Product.id).order_by(Product.name))).all()
+        wallet = await session.scalar(select(Wallet).where(Wallet.user_id == credential.user_id))
+        return {"balance": str(wallet.balance if wallet else 0), "products": [
+            {"id": str(product.id), "name": product.name, "price": str(product.price), "currency": product.currency,
+             "stock": int(stock), "delivery_mode": product.delivery_mode.value}
+            for product, stock in rows]}
+
+
+async def _reseller_auth(session: AsyncSession, key: str | None) -> ResellerCredential:
+    if not await reseller_enabled(session):
+        raise HTTPException(status_code=503, detail="Reseller API is currently disabled")
+    if not key or len(key) > 256:
+        raise HTTPException(status_code=401, detail="Provide your reseller key in X-API-Key")
+    import hashlib
+    credential = await session.scalar(select(ResellerCredential).where(
+        ResellerCredential.key_hash == hashlib.sha256(key.encode()).hexdigest(), ResellerCredential.is_active.is_(True)))
+    if not credential:
+        raise HTTPException(status_code=401, detail="Invalid reseller key")
+    return credential
+
+
+class ResellerPurchaseWrite(BaseModel):
+    product_id: UUID
+    quantity: int = Field(ge=1, le=100)
+    request_id: str = Field(min_length=8, max_length=14, pattern=r"^[a-zA-Z0-9_-]+$")
+
+
+@router.post("/reseller/purchases", status_code=201)
+async def reseller_purchase(payload: ResellerPurchaseWrite, x_api_key: str | None = Header(default=None),
+                            session: AsyncSession = Depends(get_session)):
+    credential = await _reseller_auth(session, x_api_key)
+    # Request IDs make client retries safe: never charge twice for the same request.
+    # Serialize a reseller's purchases before checking the idempotency code.
+    wallet = await session.scalar(select(Wallet).where(Wallet.user_id == credential.user_id).with_for_update())
+    if not wallet:
+        raise HTTPException(status_code=409, detail="Reseller wallet is not available")
+    public_code = "R-" + payload.request_id
+    existing = await session.scalar(select(Order).where(Order.user_id == credential.user_id,
+        Order.public_code == public_code))
+    if existing:
+        delivered = None
+        if existing.delivery_content:
+            delivered = decrypt_inventory(existing.delivery_content) if existing.delivery_content.startswith("gAAAA") else existing.delivery_content
+        return {"order_id": str(existing.id), "order_code": existing.public_code, "status": existing.status.value,
+                "amount": str(existing.total), "delivery": delivered.splitlines() if delivered else None}
+    try:
+        order, delivered = await purchase_product(session, credential.user_id, payload.product_id, payload.quantity)
+    except ValueError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # Store the client request ID as the idempotent public order reference.
+    order.public_code = public_code
+    await session.commit()
+    return {"order_id": str(order.id), "order_code": order.public_code, "status": order.status.value,
+            "amount": str(order.total), "delivery": delivered or None}
 
 
 @router.post("/webhooks/alchemy/bsc", include_in_schema=False)
@@ -1439,6 +1506,29 @@ async def admin_settings(session: AsyncSession = Depends(get_session)):
             "stored": [{"key": row.key, "value": row.value} for row in stored]}
 
 
+class ResellerApiSwitch(BaseModel):
+    enabled: bool
+
+
+@router.get("/admin/reseller-api", dependencies=[Depends(require_admin_token)])
+async def get_reseller_api_setting(session: AsyncSession = Depends(get_session)):
+    return {"enabled": await reseller_enabled(session)}
+
+
+@router.put("/admin/reseller-api", dependencies=[Depends(require_admin_token)])
+async def set_reseller_api_setting(payload: ResellerApiSwitch, session: AsyncSession = Depends(get_session)):
+    admin = await _admin_identity(session)
+    setting = await session.scalar(select(Setting).where(Setting.key == "reseller_api_enabled").with_for_update())
+    if setting:
+        setting.value = "true" if payload.enabled else "false"
+    else:
+        session.add(Setting(key="reseller_api_enabled", value="true" if payload.enabled else "false", secret=False))
+    session.add(AuditLog(admin_id=admin.id, action="reseller_api.toggle", entity_type="setting",
+                         entity_id="reseller_api_enabled", details={"enabled": payload.enabled}))
+    await session.commit()
+    return {"enabled": payload.enabled}
+
+
 @router.get("/admin/health", dependencies=[Depends(require_admin_token)])
 async def admin_health(session: AsyncSession = Depends(get_session)):
     cfg = get_settings()
@@ -1832,3 +1922,20 @@ async def delete_admin_stock_item(product_id: UUID, item_id: UUID, session: Asyn
         InventoryItem.product_id == product_id, InventoryItem.status == InventoryStatus.AVAILABLE)) or 0
     await session.commit()
     return {"id": str(item_id), "deleted": True, "available_stock": available}
+
+
+@router.delete("/admin/products/{product_id}/stock", dependencies=[Depends(require_admin_token)])
+async def delete_all_admin_stock(product_id: UUID, session: AsyncSession = Depends(get_session)):
+    product = await session.get(Product, product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    admin = await _admin_identity(session)
+    result = await session.execute(delete(InventoryItem).where(
+        InventoryItem.product_id == product_id,
+        InventoryItem.status == InventoryStatus.AVAILABLE,
+    ))
+    deleted = result.rowcount or 0
+    session.add(AuditLog(admin_id=admin.id, action="inventory.delete_all", entity_type="product",
+                         entity_id=str(product_id), details={"deleted": deleted}))
+    await session.commit()
+    return {"deleted": deleted, "available_stock": 0}

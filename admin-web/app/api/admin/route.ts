@@ -40,6 +40,7 @@ async function proxyAdminRequest(request: NextRequest) {
     admins: "/api/v1/admin/admins",
     reports: "/api/v1/admin/reports",
     settings: "/api/v1/admin/settings",
+    "reseller-api": "/api/v1/admin/reseller-api",
     maintenance: "/api/v1/admin/maintenance",
     health: "/api/v1/admin/health",
     search: "/api/v1/admin/search",
@@ -173,6 +174,11 @@ async function proxyAdminRequest(request: NextRequest) {
     });
     path = `${paths.stock}/${id}/stock?${params.toString()}`;
   }
+  if (resource === "stock" && request.method === "DELETE" && request.nextUrl.searchParams.get("all") === "true") {
+    const id = request.nextUrl.searchParams.get("id") ?? "";
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return NextResponse.json({ error: "Invalid product id." }, { status: 400 });
+    path = `${paths.stock}/${id}/stock`;
+  }
   if (resource === "stock" && ["PATCH", "DELETE"].includes(request.method)) {
     const id = request.nextUrl.searchParams.get("id") ?? "";
     const itemId = request.nextUrl.searchParams.get("item_id") ?? "";
@@ -210,7 +216,7 @@ async function proxyAdminRequest(request: NextRequest) {
             resource === "coupons" || resource === "tiers" || resource === "roles" || resource === "admins" || resource === "wallet-credit" ||
             (resource === "orders" && request.nextUrl.searchParams.get("action") === "deliver") || resource === "customers" || resource === "deposit-sweep-all" || resource === "deposit-bnb-recoveries")) &&
           !(request.method === "PATCH" && ["orders", "coupons", "replacements", "admins", "categories", "stock"].includes(resource ?? "")) &&
-          !(request.method === "PUT" && ["tiers", "roles", "maintenance"].includes(resource ?? "")) &&
+          !(request.method === "PUT" && ["tiers", "roles", "maintenance", "reseller-api"].includes(resource ?? "")) &&
           !(request.method === "DELETE" && ["catalog", "categories", "stock", "coupons"].includes(resource ?? "")))) {
       return NextResponse.json({ error: "Unsupported admin operation." }, { status: 405 });
     }

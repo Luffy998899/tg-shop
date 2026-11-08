@@ -41,7 +41,13 @@ def _product_notice(product, *, stock: int, added: int | None = None) -> str:
     price = html.escape(f"{product.price:.2f}")
     warranty = html.escape(format_warranty(product.warranty_days))
     if added is None:
-        message = render_product_text(str(getattr(product, "announcement_message", "") or "").strip())
+        template = str(getattr(product, "announcement_message", "") or "").strip()
+        values = {"stock": str(stock), "warranty": format_warranty(product.warranty_days), "price": f"${product.price:.2f}"}
+        message = render_product_text(re.sub(r"\{(stock|warranty|price)\}", lambda match: values[match.group(1)], template))
+        # Saved announcement copy is the complete announcement. Appending the
+        # auto-generated facts made edited copy look stale and duplicated details.
+        if message:
+            return f"<b>{name}</b>\n\n{message}"
         details = [f"🛡 Warranty: {warranty}", f"💵 Price: ${price}", f"📦 Stock: {stock}"]
     else:
         template = str(getattr(product, "restock_message", "") or "").strip()

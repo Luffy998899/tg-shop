@@ -4,6 +4,7 @@ import { FormEvent, useCallback, useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import MaintenanceControl from "./MaintenanceControl";
+import ResellerApiControl from "./ResellerApiControl";
 
 type Row = Record<string, unknown>;
 type Props = { section: string; tiers?: Row[]; onRefresh?: () => void; onBack?: () => void };
@@ -122,7 +123,7 @@ export default function ResourceWorkspace({ section, tiers = [], onRefresh, onBa
   return <section className="panel deposits-panel"><div className="panel-heading deposits-heading"><div><p className="eyebrow">OPERATIONS</p><h2>{recordId ? `${definition.title} detail` : definition.title}</h2><p className="panel-subtitle">Records and status from the Nova Keys database.</p></div><div className="catalog-actions">{recordId && <button className="secondary-button compact" onClick={() => window.history.back()}>← Back to list</button>}{onBack && <button className="secondary-button compact" onClick={onBack}>← Back to admins</button>}{section === "Reports" && <select aria-label="Report date range" value={period} onChange={(event) => setPeriod(event.target.value)}><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="365">Last 365 days</option></select>}{definition.fields && section !== "Replacements" && !recordId && <button className="primary-button compact" onClick={openNew}>{section === "Broadcasts" ? "Compose broadcast" : section === "Admins & Roles" ? "Add admin" : `Add ${section.slice(0, -1).toLowerCase()}`}</button>}<button className="refresh-button" onClick={() => void load()} disabled={loading}>↻ Refresh</button></div></div>
     {section === "Admins & Roles" && <div className="ledger-toolbar"><button className="secondary-button compact" onClick={() => setShowRoles(true)}>Manage roles and permissions →</button></div>}
     {error && <div className="error-banner"><span>{error}</span><button onClick={() => setError("")}>Dismiss</button></div>}{notice && <div className="save-success">{notice}</div>}
-    {section === "Settings" && <MaintenanceControl />}
+    {section === "Settings" && <><MaintenanceControl /><ResellerApiControl /></>}
     <div className="generic-table-wrap">
       <table className="generic-table">
         <thead><tr>{definition.columns.map((column) => <th key={column}>{column.replaceAll("_", " ")}</th>)}{["Customer Tiers", "Replacements", "Coupons", "Admins & Roles", "Roles"].includes(section) && <th>Actions</th>}</tr></thead>

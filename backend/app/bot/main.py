@@ -1,8 +1,10 @@
 import asyncio
 from html import escape
 import json
+import hashlib
 import logging
 from math import ceil
+import secrets
 import re
 from html import unescape
 from io import BytesIO
@@ -24,7 +26,7 @@ from sqlalchemy.orm import selectinload
 from app.core.config import get_settings
 from app.core.bot_ui import load_bot_ui
 from app.core.db import SessionLocal
-from app.models.entities import Admin, AdminRole, AuditLog, Broadcast, BroadcastDelivery, Category, DeliveryMode, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, Setting, User, Wallet, WalletTransaction
+from app.models.entities import Admin, AdminRole, AuditLog, Broadcast, BroadcastDelivery, Category, DeliveryMode, DepositInvoice, InventoryItem, InventoryStatus, InvoiceStatus, Order, OrderEvent, OrderItem, OrderStatus, Product, ResellerCredential, Setting, User, Wallet, WalletTransaction
 from app.services.orders import purchase_product, quote_purchase
 from app.services.customers import find_credit_customer, sync_customer_identity
 from app.bot.membership import CustomerAccessMiddleware, channel_username
@@ -612,7 +614,56 @@ async def referrals_callback(query: CallbackQuery) -> None:
 
 @dp.callback_query(F.data == "menu:api")
 async def api_menu_callback(query: CallbackQuery) -> None:
-    await query.answer("API access is not enabled yet. Contact support.", show_alert=True)
+    async with SessionLocal() as session:
+        enabled = await session.scalar(select(Setting.value).where(Setting.key == "reseller_api_enabled")) == "true"
+        user = await session.scalar(select(User).where(User.telegram_id == query.from_user.id))
+        credential = await session.scalar(select(ResellerCredential).where(ResellerCredential.user_id == user.id)) if user else None
+        balance = await session.scalar(select(Wallet.balance).where(Wallet.user_id == user.id)) if user else None
+    if not enabled:
+        await query.answer("Reseller API is temporarily unavailable.", show_alert=True)
+        return
+    if not user:
+        await query.answer("Send /start first to create your account.", show_alert=True)
+        return
+    key_markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔐 Create / rotate API key", callback_data="reseller:key")],
+        [InlineKeyboardButton(text="⌂ Home", callback_data="home")],
+    ])
+    await query.message.answer(
+        "<b>🤝 Reseller API</b>\n\n"
+        "Connect your shop bot to list our active products and stock, then buy stock using your Nova Keys wallet. "
+        "Set your own retail prices in your bot. Your wallet is charged at our listed price.\n\n"
+        f"Wallet balance: <b>${format_wallet_balance(balance or 0)}</b>\n"
+        "Create a private API key below. The key is shown once; rotating it immediately disables the previous key. "
+        "Never share it with customers. The integration guide is attached.",
+        reply_markup=key_markup, parse_mode="HTML")
+    try:
+        from pathlib import Path
+        guide = Path(__file__).resolve().parents[3] / "docs" / "reseller-api.md"
+        await query.message.answer_document(BufferedInputFile(guide.read_bytes(), filename="Nova-Keys-Reseller-API.md"),
+                                            caption="Reseller API integration guide")
+    except OSError:
+        pass
+    await query.answer()
+
+
+@dp.callback_query(F.data == "reseller:key")
+async def reseller_key_callback(query: CallbackQuery) -> None:
+    async with SessionLocal() as session, session.begin():
+        enabled = await session.scalar(select(Setting.value).where(Setting.key == "reseller_api_enabled")) == "true"
+        user = await session.scalar(select(User).where(User.telegram_id == query.from_user.id).with_for_update())
+        if not enabled or not user:
+            await query.answer("Reseller access is unavailable.", show_alert=True)
+            return
+        raw_key = "nova_" + secrets.token_urlsafe(32)
+        credential = await session.scalar(select(ResellerCredential).where(ResellerCredential.user_id == user.id).with_for_update())
+        if credential:
+            credential.key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
+            credential.is_active = True
+        else:
+            session.add(ResellerCredential(user_id=user.id, key_hash=hashlib.sha256(raw_key.encode()).hexdigest()))
+    await query.message.answer(f"<b>Your new reseller API key</b>\n\n<code>{escape(raw_key)}</code>\n\nSave it securely now. It cannot be displayed again.", parse_mode="HTML")
+    await query.answer("New key created")
 
 
 @dp.callback_query(F.data == "menu:warranty")

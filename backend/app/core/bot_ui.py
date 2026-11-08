@@ -16,6 +16,7 @@ def default_bot_ui() -> dict:
         ("orders", "Purchase history", "History", "orders:list", "🧾", "primary"),
         ("referral", "Refer & Earn", "Refer & Earn", "referrals:home", "🎁", "success"),
         ("support", "Support — Get help", "Support", "menu:support", "💬", "primary"),
+        ("api", "🤝 Reseller / API", "Reseller / API", "menu:api", "🤝", "primary"),
         ("warranty", "Warranty", "Warranty", "menu:warranty", "🛡", "primary"),
     ]
     return {
@@ -79,6 +80,8 @@ async def load_bot_ui(session: AsyncSession) -> dict:
         merged_buttons.append({**base, **item,
                                "emoji_id": item.get("emoji_id") or base.get("emoji_id", ""),
                                "quick_label": item.get("quick_label") or base.get("quick_label") or item.get("label", "Menu")})
+    existing_ids = {item.get("id") for item in merged_buttons}
+    merged_buttons.extend(item for item in defaults["buttons"] if item["id"] not in existing_ids)
     if not any(item.get("action") == "referrals:home" for item in merged_buttons):
         merged_buttons.append(next(item for item in defaults["buttons"] if item["action"] == "referrals:home"))
     result["buttons"] = merged_buttons

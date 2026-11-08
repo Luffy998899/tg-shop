@@ -11,6 +11,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.models.entities import Broadcast, BroadcastDelivery, Product, User
+from app.services.catalog import render_product_text
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("nova.broadcast")
@@ -69,23 +70,36 @@ async def deliver_pending(bot: Bot) -> None:
                     button_kwargs["text"] = f"{fallback} {label}"
                 markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(**button_kwargs)]])
             try:
+                # Native Unicode emoji pass through unchanged. :<emoji-id>: is
+                # the admin UI's portable notation for Telegram custom emoji.
+                outbound = render_product_text(message) if not product else message
                 await bot.send_message(
-                    telegram_id, message, reply_markup=markup,
-                    parse_mode="HTML" if product else None,
+                    telegram_id, outbound, reply_markup=markup,
+                    parse_mode="HTML",
                 )
             except TelegramBadRequest:
                 if not product:
-                    raise
+                    # If Telegram rejects a custom emoji entity (for example the
+                    # bot account cannot use it), preserve Unicode emoji and retry
+                    # as plain text after removing the custom markup.
+                    plain = re.sub(r'<tg-emoji\s+emoji-id="\d+"[^>]*>(.*?)</tg-emoji>', r"\1", outbound, flags=re.DOTALL)
+                    await bot.send_message(telegram_id, plain, reply_markup=markup)
+                    result = "SENT"
+                else:
+                    result = None
+                if not product:
+                    pass
+                else:
                 # Custom emoji require Telegram Premium on the bot owner's account.
                 # If unavailable, retry using each emoji's visible fallback text.
-                fallback_message = re.sub(r'<tg-emoji\s+emoji-id="\d+"[^>]*>(.*?)</tg-emoji>', r"\1", message, flags=re.DOTALL)
-                callback = f"product:{product.id}:a" if product_action == "details" else f"buy:{product.id}:1"
-                fallback = product.emoji if product_action == "details" else product.restock_emoji
-                label = "View product" if product_action == "details" else "🛒 Buy now"
-                fallback_markup = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text=f"{fallback} {label}" if fallback else label, callback_data=callback)
-                ]])
-                await bot.send_message(telegram_id, fallback_message, reply_markup=fallback_markup, parse_mode="HTML")
+                    fallback_message = re.sub(r'<tg-emoji\s+emoji-id="\d+"[^>]*>(.*?)</tg-emoji>', r"\1", message, flags=re.DOTALL)
+                    callback = f"product:{product.id}:a" if product_action == "details" else f"buy:{product.id}:1"
+                    fallback = product.emoji if product_action == "details" else product.restock_emoji
+                    label = "View product" if product_action == "details" else "🛒 Buy now"
+                    fallback_markup = InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text=f"{fallback} {label}" if fallback else label, callback_data=callback)
+                    ]])
+                    await bot.send_message(telegram_id, fallback_message, reply_markup=fallback_markup, parse_mode="HTML")
             result = "SENT"
         except Exception as exc:
             log.warning("Broadcast delivery failed (%s)", type(exc).__name__)

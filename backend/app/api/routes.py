@@ -19,7 +19,7 @@ from app.models.entities import Admin, AdminRole, AuditLog, BlockchainTransactio
 from app.services.inventory import add_inventory_item, decrypt_inventory, encrypt_inventory, inventory_fingerprint
 from app.services.catalog import product_added_notice, stock_added_notice
 from app.services.payments.alchemy import is_bsc_address_activity, verify_webhook_signature
-from app.services.orders import deliver_manual_order, purchase_product
+from app.services.orders import deliver_manual_order, purchase_product, quote_purchase
 from app.services.payments.sweeper import queue_bnb_recovery
 from app.services.payments.deposit_policy import deposit_status, unresolved_deposit
 from app.services.wallet import InsufficientBalance, post_wallet_transaction
@@ -86,7 +86,16 @@ async def reseller_purchase(payload: ResellerPurchaseWrite, x_api_key: str | Non
         return {"order_id": str(existing.id), "order_code": existing.public_code, "status": existing.status.value,
                 "amount": str(existing.total), "delivery": delivered.splitlines() if delivered else None}
     try:
-        order, delivered = await purchase_product(session, credential.user_id, payload.product_id, payload.quantity)
+        product = await session.get(Product, payload.product_id)
+        if not product or not product.is_active:
+            raise ValueError("The product is not available")
+        quote = await quote_purchase(session, credential.user_id, product, payload.quantity)
+        if quote["total"] <= 0:
+            raise ValueError("Reseller purchases must have a positive price")
+        order, delivered = await purchase_product(
+            session, credential.user_id, payload.product_id, payload.quantity,
+            expected_total=quote["total"],
+        )
     except ValueError as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc

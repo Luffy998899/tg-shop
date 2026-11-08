@@ -22,7 +22,7 @@ Response contains the wallet `balance`, and each active product's `id`, `name`, 
 {"product_id":"PRODUCT_UUID","quantity":1,"request_id":"order-2026-000001"}
 ```
 
-Use a unique, stable `request_id` (8–100 characters) and reuse it for retries. Success returns an order code, status, amount charged, and automatic delivery where applicable. Purchases fail with `409` if the product is inactive, stock is insufficient, or the reseller wallet cannot cover the full price. Manual-delivery products return a pending order status; contact support to arrange fulfillment.
+Use a unique, stable `request_id` (8–14 letters, numbers, underscores, or hyphens) and reuse it for retries. Success returns an order code, status, amount charged, and automatic delivery where applicable. Purchases fail with `409` if the product is inactive, stock is insufficient, the reseller wallet cannot cover the full price, or the final price is zero. Every successful reseller purchase therefore debits a positive amount from the reseller's wallet. Manual-delivery products return a pending order status; contact support to arrange fulfillment.
 
 ## Examples
 

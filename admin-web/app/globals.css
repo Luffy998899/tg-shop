@@ -10,7 +10,7 @@ button,input { font:inherit; }
 button { cursor:pointer; }
 
 .admin-shell { min-height:100vh; display:grid; grid-template-columns:244px minmax(0,1fr); }
-.sidebar { position:sticky; top:0; height:100vh; display:flex; flex-direction:column; padding:27px 17px 20px; background:#101114; border-right:1px solid #23242b; }
+.sidebar { position:sticky; top:0; height:100vh; min-height:0; display:flex; flex-direction:column; overflow:hidden; padding:27px 17px 20px; background:#101114; border-right:1px solid #23242b; }
 .brand-lockup { display:flex; gap:11px; align-items:center; }
 .brand-mark { width:38px; height:38px; display:grid; place-items:center; border-radius:12px 12px 12px 4px; color:#111221; background:var(--mint); font:800 19px Georgia,serif; box-shadow:0 4px 22px #7074f530; }
 .brand-lockup strong { display:block; letter-spacing:.17em; font-size:14px; }
@@ -18,7 +18,9 @@ button { cursor:pointer; }
 .sidebar-brand { padding:0 9px 38px; }
 .nav-label,.eyebrow { color:#79868a; letter-spacing:.13em; font-size:10px; font-weight:700; }
 .nav-label { padding:0 12px 11px; }
-.side-nav { display:grid; gap:5px; }
+.side-nav { display:grid; flex:1 1 auto; min-height:0; align-content:start; gap:5px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:#454857 transparent; }
+.side-nav::-webkit-scrollbar { width:8px; }
+.side-nav::-webkit-scrollbar-thumb { background:#454857; border-radius:8px; }
 .nav-item { display:flex; gap:12px; align-items:center; width:100%; padding:11px 12px; border:1px solid transparent; border-radius:9px; background:transparent; color:#a0aaa9; text-align:left; transition:.18s ease; }
 .nav-item:hover { color:var(--text); background:#171d25; }
 .nav-item.active { background:#1b1c2c; color:#dfe0ff; border-color:#343550; }

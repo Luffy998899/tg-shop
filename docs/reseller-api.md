@@ -12,7 +12,7 @@ Send `X-API-Key: YOUR_RESELLER_KEY` on every request. A disabled API returns `50
 
 `GET /reseller/products`
 
-Response contains the wallet `balance`, and each active product's `id`, `name`, wholesale `price`, `currency`, current `stock`, and `delivery_mode`. You may show customers your own retail price; the Nova Keys purchase is charged at the listed store price.
+Response contains the wallet `balance`, and each active product explicitly enabled for reseller access in the admin product editor: `id`, `name`, wholesale `price`, `currency`, current `stock`, and `delivery_mode`. Products not enabled for the reseller API are omitted. Set the customer-facing retail price in your own bot; the Nova Keys purchase is charged at the listed store price.
 
 ## Purchase
 

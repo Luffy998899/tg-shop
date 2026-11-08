@@ -40,7 +40,7 @@ async def reseller_products(x_api_key: str | None = Header(default=None)):
         credential = await _reseller_auth(session, x_api_key)
         rows = (await session.execute(select(Product, func.count(InventoryItem.id)).outerjoin(
             InventoryItem, (InventoryItem.product_id == Product.id) & (InventoryItem.status == InventoryStatus.AVAILABLE)
-        ).where(Product.is_active.is_(True)).group_by(Product.id).order_by(Product.name))).all()
+        ).where(Product.is_active.is_(True), Product.reseller_enabled.is_(True)).group_by(Product.id).order_by(Product.name))).all()
         wallet = await session.scalar(select(Wallet).where(Wallet.user_id == credential.user_id))
         return {"balance": str(wallet.balance if wallet else 0), "products": [
             {"id": str(product.id), "name": product.name, "price": str(product.price), "currency": product.currency,
@@ -87,7 +87,7 @@ async def reseller_purchase(payload: ResellerPurchaseWrite, x_api_key: str | Non
                 "amount": str(existing.total), "delivery": delivered.splitlines() if delivered else None}
     try:
         product = await session.get(Product, payload.product_id)
-        if not product or not product.is_active:
+        if not product or not product.is_active or not product.reseller_enabled:
             raise ValueError("The product is not available")
         quote = await quote_purchase(session, credential.user_id, product, payload.quantity)
         if quote["total"] <= 0:
@@ -164,6 +164,7 @@ class ProductWrite(BaseModel):
     price: Decimal = Field(ge=0, max_digits=16, decimal_places=2)
     delivery_mode: DeliveryMode = DeliveryMode.MANUAL_ADMIN
     warranty_days: int = Field(default=7, ge=0, le=3650)
+    reseller_enabled: bool = False
     bulk_prices: list[BulkPriceWrite] | None = Field(default=None, max_length=30)
 
     @field_validator("bulk_prices")
@@ -1609,7 +1610,8 @@ def _admin_product_data(product: Product, inventory_count: int = 0) -> dict:
             "restock_message": product.restock_message,
             "delivery_instructions": product.delivery_instructions, "price": str(product.price), "currency": product.currency,
             "delivery_mode": product.delivery_mode.value, "warranty_days": product.warranty_days,
-            "is_active": product.is_active, "inventory_count": inventory_count}
+            "is_active": product.is_active, "reseller_enabled": product.reseller_enabled,
+            "inventory_count": inventory_count}
 
 
 async def _admin_product_data_with_stock(session: AsyncSession, products: list[Product]) -> list[dict]:

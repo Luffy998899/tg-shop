@@ -105,6 +105,7 @@ class Product(Base, IDMixin, TimestampMixin):
     delivery_mode: Mapped[DeliveryMode] = mapped_column(Enum(DeliveryMode), default=DeliveryMode.AUTO)
     warranty_days: Mapped[int] = mapped_column(Integer, default=7)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    reseller_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     bulk_prices: Mapped[list[ProductBulkPrice]] = relationship(cascade="all, delete-orphan")
     __table_args__ = (CheckConstraint("price >= 0", name="ck_product_price_nonnegative"),)
 
